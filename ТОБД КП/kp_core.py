@@ -1,244 +1,280 @@
 # -*- coding: utf-8 -*-
-"""kp_core.py — ядро расчётов курсового проекта (аналог раздела A ноутбука).
+"""kp_core.py — ядро расчётов курсового проекта (формулы (1)–(20) текста Главы 1).
 
-Загрузка чанками, аудит качества, очистка, статистические функции по
-формулам (1)-(20) текста Главы 1. Используется и для прогона анализа,
-и для сборки исполненного ноутбука (код функций вставляется в раздел A).
+ФАЙЛ СГЕНЕРИРОВАН build_notebook.py из ячеек раздела A ноутбука (тег `core`); вручную не редактировать.
+Загрузка данных, аудит, статистические функции — те же, что выполняются в kp_yield_analysis.ipynb.
 """
-import os, re, time, math
+import os, re, time, math, json
 import numpy as np
 import pandas as pd
 from scipy import stats
+import statsmodels.api as sm
 
-BASE = os.path.dirname(os.path.abspath(__file__))
+# --- Пути, конфигурация, справочные словари ---
+BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.path.abspath(os.curdir)
 DATA_DIR = os.path.join(BASE, "data")
-INTERIM = os.path.join(BASE, "data", "interim")
+INTERIM = os.path.join(DATA_DIR, "interim")
 TABLES = os.path.join(BASE, "outputs", "tables")
 FIGURES = os.path.join(BASE, "outputs", "figures")
 for d in (INTERIM, TABLES, FIGURES):
     os.makedirs(d, exist_ok=True)
-
 CSV_MAIN = os.path.join(DATA_DIR, "Production_Crops_Livestock_E_All_Data_Normalized.csv")
-SRC_CSV = CSV_MAIN  # исходный CSV не меняется
 
 CFG = {
-    "elements": {5412: "yield_kg_ha", 5312: "area_ha", 5510: "production_t"},
-    "item_codes_prelim": {15: "Wheat", 44: "Barley", 56: "Maize", 27: "Rice (Paddy)"},
-    "window_full": (1961, 2024),
-    "window_recent": (1992, 2024),
-    "window_final": (1992, 2024),          # итоговое окно (n = 33), согласуется с гл. 1
-    "split_halves_rule": "первые 16 лет против последних 17 (при n=33)",
-    "train": (1992, 2019),
-    "holdout": (2020, 2024),
-    "forecast": (2025, 2026),
-    "z_threshold": 3.0,                    # модифицированная Z (17)
-    "iqr_k_inner": 1.5, "iqr_k_outer": 3.0,
-    "flag_A_share_min": 0.90,
-    "agg_area_code_min": 5000,
-    "consistency_tol": 0.01,               # 1 % по формулам (1)-(2)
-    "dpi": 220,
+    "elements": {5412: "yield_raw", 5312: "area_ha", 5510: "production_t"},
+    "yield_divisor": None,                    # переход к т/га: определяется в разделе B (1000 для кг/га, 10 000 для гг/га)
+    "window_full": (1961, 2024), "window_recent": (1992, 2024),
+    "window_final": (1992, 2024),             # n = 33, согласовано с гл. 1
+    "window_probe": (2000, 2024),             # проверка чувствительности к началу окна
+    "split_halves_rule": "первые 16 лет против последних 17 (при n = 33)",
+    "train": (1992, 2019), "holdout": (2020, 2024), "forecast": (2025, 2026),
+    "z_classic": 3.0, "z_threshold": 3.5, "iqr_k_inner": 1.5, "iqr_k_outer": 3.0,
+    "flag_A_share_min": 0.90, "agg_area_code_min": 5000,
+    "consistency_tol": 0.01, "min_years": 10, "alpha": 0.05, "dpi": 220,
 }
+# FINAL — заданный список кандидатов; какие из них войдут в анализ, определяют критерии раздела F.
+FINAL = {"areas": ["Russian Federation", "Kazakhstan", "France", "United States of America", "China"],
+         "items": ["Wheat", "Barley", "Maize (corn)"],
+         "main_row": ("Russian Federation", "Wheat")}
+POOL_AREAS = ["Russian Federation", "Kazakhstan", "Ukraine", "Belarus", "Poland", "Germany",
+              "France", "United States of America", "Canada", "India", "China", "Argentina",
+              "Australia", "Türkiye"]
+POOL_ITEMS = list(FINAL["items"])
+
+CROP_RU = {"Wheat": "пшеница", "Barley": "ячмень", "Maize (corn)": "кукуруза"}
+AREA_RU = {"Russian Federation": "Россия", "Kazakhstan": "Казахстан", "Ukraine": "Украина",
+           "Belarus": "Беларусь", "Poland": "Польша", "Germany": "Германия", "France": "Франция",
+           "United States of America": "США", "Canada": "Канада", "India": "Индия", "China": "Китай",
+           "Argentina": "Аргентина", "Australia": "Австралия", "Türkiye": "Турция"}
+AREA_CODE2 = {"Russian Federation": "RU", "Kazakhstan": "KZ", "Ukraine": "UA", "Belarus": "BY",
+              "Poland": "PL", "Germany": "DE", "France": "FR", "United States of America": "US",
+              "Canada": "CA", "India": "IN", "China": "CN", "Argentina": "AR", "Australia": "AU",
+              "Türkiye": "TR"}
+def ru(area): return AREA_RU.get(area, area)
+def ru_crop(item): return CROP_RU.get(item, item)
+def fm(x, nd=1):
+    """Число с десятичной запятой (для текста на русском)."""
+    return f"{x:.{nd}f}".replace(".", ",")
+def fk(x):
+    """Целое число с пробелом в качестве разделителя разрядов."""
+    return format(x, ",.0f").replace(",", " ")
 
 USECOLS = ["Area Code", "Area", "Item Code", "Item", "Element Code",
            "Year Code", "Unit", "Value", "Flag"]
-DTYPES = {"Area": "category", "Item": "category", "Unit": "category",
-          "Flag": "category", "Element Code": "int16", "Item Code": "int16",
-          "Year Code": "int16", "Value": "float32"}
+DTYPES = {"Area": "category", "Item": "category", "Unit": "category", "Flag": "category",
+          "Element Code": "int16", "Item Code": "int16", "Year Code": "int16", "Value": "float32"}
 
-
-def load_cereals(csv_path=SRC_CSV, chunksize=500_000, verbose=False):
-    """Этап B: чтение чанками с фильтрацией по КОДАМ элементов и культур.
-
-    Возвращает (df, meta) — df со столбцами area/item/element/year/value/flag.
-    """
-    t0 = time.time()
-    peak_rows = 0
-    chunks = []
-    for ch in pd.read_csv(csv_path, usecols=USECOLS, dtype=DTYPES,
-                          chunksize=chunksize):
-        peak_rows += len(ch)
-        sel = ch[ch["Element Code"].isin(CFG["elements"].keys())]
-        if len(sel):
-            chunks.append(sel)
-    raw = pd.concat(chunks, ignore_index=True)
-    # зерновые: коды подтверждаются по справочнику ItemCodes.csv (см. verify_item_codes)
-    cereal_codes = set(verify_item_codes()["code"])
-    cereals = raw[raw["Item Code"].isin(cereal_codes)].copy()
-    cereals["element"] = cereals["Element Code"].map(CFG["elements"])
-    cereals = cereals.rename(columns={"Area": "area", "Item": "item",
-                                      "Year Code": "year", "Value": "value",
-                                      "Flag": "flag"})
-    cereals = cereals[["area", "item", "element", "year", "value", "flag"]]
-    for c in ("area", "item", "element", "flag"):
-        cereals[c] = cereals[c].astype("category")
-    cereals["year"] = cereals["year"].astype("int16")
-    cereals["value"] = cereals["value"].astype("float32")
-    meta = {"rows_total_scanned": peak_rows, "rows_elements": len(raw),
-            "rows_cereals": len(cereals), "seconds": round(time.time() - t0, 1)}
-    if verbose:
-        print(meta)
-    return cereals.reset_index(drop=True), meta
-
-
+# --- Функции этапов B–D: загрузка, справочники, перевод единиц ---
 def verify_item_codes(path=os.path.join(DATA_DIR, "Production_Crops_Livestock_E_ItemCodes.csv")):
-    """Подтверждение кодов зерновых по справочнику (без внешних зависимостей от csv-модуля)."""
-    keywords = [r"^Wheat\b", r"^Barley\b", r"^Maize\b", r"^Rice \(Paddy\)",
-                r"^Rye\b", r"^Oats\b", r"^Sorghum\b", r"^Millet\b",
-                r"^Cereals\b", r"^Triticale\b", r"^Buckwheat\b"]
+    """Подтверждение кодов зерновых культур по справочнику ItemCodes.csv."""
+    keywords = [r"^Wheat\b", r"^Barley\b", r"^Maize\b", r"^Rice\b", r"^Rye\b", r"^Oats\b",
+                r"^Sorghum\b", r"^Millet\b", r"^Cereals\b", r"^Triticale\b", r"^Buckwheat\b"]
     rows = []
     with open(path, encoding="utf-8-sig") as f:
-        header = f.readline().strip().split(",")
+        f.readline()
         for line in f:
             parts = line.rstrip("\n").split(",")
             if len(parts) < 3:
                 continue
             try:
-                code = int(parts[0])
+                c = int(parts[0])
             except ValueError:
                 continue
             name = ",".join(parts[2:]).strip('"')
             if any(re.match(k, name) for k in keywords):
-                rows.append({"code": code, "name": name})
+                rows.append({"code": c, "name": name})
     return pd.DataFrame(rows)
 
+def csv_is_real(path):
+    """True, если по пути лежит настоящий CSV, а не Git LFS-указатель (~130 байт)."""
+    if not os.path.exists(path):
+        return False
+    with open(path, "rb") as f:
+        head = f.read(64)
+    return (not head.startswith(b"version https://git-lfs")) and os.path.getsize(path) > 10_000_000
 
-def is_aggregate(df, min_code=CFG["agg_area_code_min"]):
-    """Агрегаты (World, Asia, EU...): Area Code >= 5000."""
+def load_cereals(csv_path=CSV_MAIN, chunksize=500_000):
+    """Этап B: чтение чанками, usecols+dtype, фильтрация по КОДАМ элементов и культур."""
+    t0 = time.time(); scanned = 0; chunks = []; units = {}
+    for ch in pd.read_csv(csv_path, usecols=USECOLS, dtype=DTYPES, chunksize=chunksize):
+        scanned += len(ch)
+        sel = ch[ch["Element Code"].isin(CFG["elements"].keys())]
+        if len(sel):
+            chunks.append(sel)
+            for ec, un in sel[["Element Code", "Unit"]].drop_duplicates().itertuples(index=False):
+                units.setdefault(int(ec), set()).add(str(un))
+    raw = pd.concat(chunks, ignore_index=True)
+    cereal_codes = set(verify_item_codes()["code"])
+    cereals = raw[raw["Item Code"].isin(cereal_codes)].copy()
+    cereals["element"] = cereals["Element Code"].map(CFG["elements"])
+    cereals = cereals.rename(columns={"Area": "area", "Item": "item", "Year Code": "year",
+                                      "Value": "value", "Flag": "flag"})
+    cereals = cereals[["area", "item", "element", "year", "value", "flag"]]
+    for c in ("area", "item", "element", "flag"):
+        cereals[c] = cereals[c].astype("category")
+    cereals["year"] = cereals["year"].astype("int16")
+    cereals["value"] = cereals["value"].astype("float32")
+    meta = {"mode": "csv", "rows_total_scanned": scanned, "rows_elements": len(raw),
+            "rows_cereals": len(cereals), "seconds": round(time.time() - t0, 1),
+            "units": {str(k): sorted(v) for k, v in units.items()}}
+    return cereals.reset_index(drop=True), meta
+
+def load_cached():
+    """Запасной путь, если CSV недоступен (например, не скачан объект Git LFS): кэш предыдущего прогона."""
+    p = os.path.join(INTERIM, "cereals.parquet"); m = os.path.join(INTERIM, "load_meta.json")
+    if not (os.path.exists(p) and os.path.exists(m)):
+        raise FileNotFoundError("Нет ни исходного CSV, ни кэша data/interim (cereals.parquet, load_meta.json)")
+    with open(m, encoding="utf-8") as f:
+        meta = json.load(f)
+    meta["mode"] = "cache"
+    cached = pd.read_parquet(p)
+    if "yield_kg_ha" in set(cached["element"].astype(str)):      # имя элемента в кэше прежней версии ноутбука
+        cached["element"] = cached["element"].astype(str).replace({"yield_kg_ha": "yield_raw"}).astype("category")
+    return cached, meta
+
+def units_divisor(unit_str):
+    """Делитель для перевода урожайности в т/га по названию единицы: кг/га -> 1000, гг/га -> 10 000."""
+    u = str(unit_str).lower()
+    if "kg" in u:
+        return 1000
+    if "hg" in u:
+        return 10000
+    raise ValueError(f"Неизвестная единица урожайности: {unit_str!r}")
+
+def infer_yield_divisor(df):
+    """Делитель по данным: медиана отношения урожайности (исх. ед.) к производству/площади (т/га) по (1)."""
+    w = df.assign(element=df["element"].astype(str)).pivot_table(
+        index=["area", "item", "year"], columns="element", values="value", aggfunc="first", observed=True)
+    w = w.dropna(subset=["yield_raw", "area_ha", "production_t"])
+    w = w[(w["area_ha"] > 0) & (w["production_t"] > 0) & (w["yield_raw"] > 0)]
+    ratio = float((w["yield_raw"] / (w["production_t"] / w["area_ha"])).median())
+    div = 10 ** int(round(math.log10(ratio)))
+    if abs(ratio / div - 1) > 0.05:
+        raise ValueError(f"Не удалось определить единицу урожайности: медиана отношения = {fm(ratio, 1)}")
+    return div
+
+def aggregate_mask(names, min_code=None):
+    """Агрегаты (World, Asia, EU...): Area Code >= 5000 по справочнику AreaCodes.csv."""
+    min_code = CFG["agg_area_code_min"] if min_code is None else min_code
     codes = pd.read_csv(os.path.join(DATA_DIR, "Production_Crops_Livestock_E_AreaCodes.csv"))
     agg_names = set(codes.loc[codes["Area Code"] >= min_code, "Area"])
-    return df["area"].isin(agg_names)
-
+    return set(n for n in set(names) if n in agg_names), agg_names
 
 def pivot_series(df, area, item):
-    """Широкий ряд: год -> yield/area/production + флаг года урожайности (т/га по (2))."""
-    g = df[(df["area"] == area) & (df["item"] == item)]
+    """Широкий ряд год -> yield/area/production + флаг; т/га по формуле (2)."""
+    g = df[(df["area"] == area) & (df["item"] == item)].copy()
+    g["element"] = g["element"].astype(str)
     wide = g.pivot_table(index="year", columns="element", values="value", aggfunc="first")
-    fl = (g[g["element"] == "yield_kg_ha"]
-          .groupby("year")["flag"].agg(lambda s: str(s.iloc[0]) if len(s) else None))
-    wide["flag"] = fl
-    for c in ("yield_kg_ha", "area_ha", "production_t"):
+    wide.columns.name = None
+    gy = g[g["element"] == "yield_raw"]
+    wide["flag"] = gy.groupby("year")["flag"].first().astype(object)
+    for c in CFG["elements"].values():
         if c not in wide.columns:
             wide[c] = np.nan
-    wide["yield_t_ha"] = wide["yield_kg_ha"] / 1000.0    # формула (2), Unit = kg/ha
+    wide["yield_t_ha"] = wide["yield_raw"] / CFG["yield_divisor"]   # (2)
     return wide.sort_index()
 
-
-# ---------- Формулы (4)-(7): динамика ----------
+# --- Статистические функции: формулы (4)–(20) ---
 def dynamics(y):
-    y = np.asarray(y, dtype=float)
-    dy_chain = np.diff(y)
-    dy_base = y[1:] - y[0]
-    tr_chain = y[1:] / y[:-1] * 100.0
-    tr_base = y[1:] / y[0] * 100.0
-    n = len(y)
-    res = dict(n=n, mean=y.mean(), d_chain_mean=dy_chain.mean(),
-               d_base_last=y[-1] - y[0],
-               delta_avg=(y[-1] - y[0]) / (n - 1),
-               T_avg=(y[-1] / y[0]) ** (1.0 / (n - 1)) * 100.0)
-    return res, dict(dy_chain=dy_chain, dy_base=dy_base,
-                     tr_chain=tr_chain, tr_base=tr_base)
+    """Формулы (4)–(7): приросты, темпы роста и прироста, средние показатели."""
+    y = np.asarray(y, float); n = len(y)
+    res = dict(n=n, mean=y.mean(), d_chain_mean=np.diff(y).mean(),
+               d_base_last=y[-1]-y[0], delta_avg=(y[-1]-y[0])/(n-1),
+               T_avg=(y[-1]/y[0])**(1.0/(n-1))*100.0)                 # (7)
+    det = dict(dy_chain=np.diff(y), dy_base=y[1:]-y[0],                # (4)
+               tr_chain=y[1:]/y[:-1]*100.0, tr_base=y[1:]/y[0]*100.0)  # (5)
+    det["tp_chain"] = det["tr_chain"] - 100.0                          # (6)
+    det["tp_base"] = det["tr_base"] - 100.0
+    return res, det
 
-
-# ---------- Формулы (8)-(10): вариация ----------
 def variation(y):
-    y = np.asarray(y, dtype=float)
-    s = y.std(ddof=1)
-    med = np.median(y)
-    mad = np.median(np.abs(y - med))
-    q1, q3 = np.percentile(y, [25, 75])
-    return dict(mean=y.mean(), s=s, V=s / y.mean() * 100.0, R=y.max() - y.min(),
-                MAD=mad, IQR=q3 - q1, median=med)
+    """Формулы (8)–(10): s, V (%), R, MAD, IQR."""
+    y = np.asarray(y, float)
+    q1, q3 = np.percentile(y, [25, 75]); med = np.median(y)
+    return dict(mean=y.mean(), s=y.std(ddof=1), median=med,
+                V=y.std(ddof=1)/y.mean()*100.0, R=y.max()-y.min(),
+                MAD=np.median(np.abs(y-med)), IQR=q3-q1)
 
-
-# ---------- Формулы (11)-(15): тренд, отклонения, F ----------
 def trend_fit(years, y):
-    x = np.asarray(years, dtype=float)
-    yy = np.asarray(y, dtype=float)
-    lr = stats.linregress(x, yy)
-    yhat = lr.intercept + lr.slope * x
-    R2 = lr.rvalue ** 2
-    return dict(a0=lr.intercept, a1=lr.slope, R2=R2, p=lr.pvalue,
-                se=lr.stderr, yhat=yhat)
-
+    """Формулы (11)–(13): линейный тренд a0 + a1*t по МНК (statsmodels.OLS), R^2."""
+    x = np.asarray(years, float); yy = np.asarray(y, float)
+    X = sm.add_constant(x); ols = sm.OLS(yy, X).fit()
+    yhat = ols.predict(X)
+    ss_res = ((yy-yhat)**2).sum(); ss_tot = ((yy-yy.mean())**2).sum()
+    return dict(a0=ols.params[0], a1=ols.params[1], R2=1-ss_res/ss_tot,
+                p=ols.pvalues[1], se=ols.bse[1], yhat=yhat, ols=ols)
 
 def detrended_pct(years, y):
+    """Формула (14): относительные отклонения от тренда, %."""
     fit = trend_fit(years, y)
-    d = (y - fit["yhat"]) / fit["yhat"] * 100.0   # (14)
+    d = (np.asarray(y, float)-fit["yhat"])/fit["yhat"]*100.0
     return fit, d
 
-
 def f_test_halves(d, split_idx=None):
-    d = np.asarray(d, dtype=float)
-    n = len(d)
+    """Формула (15): F = s1^2 / s2^2 (первая половина периода к второй), двусторонний p-value.
+
+    Критерий предполагает нормальность отклонений (оговорка авторов [5]); результат — ориентир.
+    """
+    d = np.asarray(d, float); n = len(d)
     if split_idx is None:
-        split_idx = n // 2                      # правило фиксируется в конфиге
-    s1 = d[:split_idx].std(ddof=1)
-    s2 = d[split_idx:].std(ddof=1)
-    F = max(s1, s2) ** 2 / min(s1, s2) ** 2     # (15), большая дисперсия в числителе
-    df1, df2 = (split_idx - 1, n - split_idx - 1) if s1 >= s2 else (n - split_idx - 1, split_idx - 1)
-    p = 2 * min(stats.f.sf(F, df1, df2), 1.0)
-    return dict(F=F, p=p, df1=df1, df2=df2, s1=s1, s2=s2, split=split_idx)
+        split_idx = n // 2                       # правило из CFG["split_halves_rule"]
+    a, b = d[:split_idx], d[split_idx:]
+    s1, s2 = a.std(ddof=1), b.std(ddof=1)
+    F = s1**2 / s2**2
+    df1, df2 = len(a)-1, len(b)-1
+    p = min(1.0, 2*min(stats.f.cdf(F, df1, df2), stats.f.sf(F, df1, df2)))
+    return dict(F=F, p=p, df1=df1, df2=df2, s1=s1, s2=s2, split=split_idx,
+                direction="слабее" if s2 < s1 else "сильнее")   # колебания во 2-й половине относительно 1-й
 
-
-# ---------- Формулы (16)-(18): признаки аномалий ----------
 def anomaly_flags(d):
-    d = np.asarray(d, dtype=float)
-    md, sd = d.mean(), d.std(ddof=1)
-    Z = (d - md) / sd                                        # (16)
-    med = np.median(d)
-    mad = np.median(np.abs(d - med))
-    M = 0.6745 * (d - med) / (mad if mad > 0 else np.nan)   # (17)
-    q1, q3 = np.percentile(d, [25, 75])
-    iqr = q3 - q1
-    lo_in, hi_in = q1 - CFG["iqr_k_inner"] * iqr, q3 + CFG["iqr_k_inner"] * iqr
-    lo_out, hi_out = q1 - CFG["iqr_k_outer"] * iqr, q3 + CFG["iqr_k_outer"] * iqr  # (18)
-    hit_z = np.abs(Z) > CFG["z_threshold"]
+    """Формулы (16)–(18): Z (|Z| > z_classic), модифицированная Z (|M| > z_threshold), границы IQR."""
+    d = np.asarray(d, float)
+    Z = (d-d.mean())/d.std(ddof=1)                                           # (16)
+    med = np.median(d); mad = np.median(np.abs(d-med))
+    M = 0.6745*(d-med)/(mad if mad > 0 else np.nan)                          # (17)
+    q1, q3 = np.percentile(d, [25, 75]); iqr = q3-q1
+    lo_in = q1-CFG["iqr_k_inner"]*iqr; hi_in = q3+CFG["iqr_k_inner"]*iqr
+    lo_out = q1-CFG["iqr_k_outer"]*iqr; hi_out = q3+CFG["iqr_k_outer"]*iqr   # (18)
+    hit_z = np.abs(Z) > CFG["z_classic"]
     hit_m = np.abs(M) > CFG["z_threshold"]
     hit_i = (d < lo_in) | (d > hi_in)
-    hits = hit_z.astype(int) + hit_m.astype(int) + hit_i.astype(int)
-    return dict(Z=Z, M=M, in_iqr_inner=(d >= lo_in) & (d <= hi_in),
-                bounds=(lo_in, hi_in, lo_out, hi_out),
-                hit_z=hit_z, hit_m=hit_m, hit_iqr=hit_i, n_hits=hits,
-                consistent=hits >= 2, single=hits == 1)
+    hits = hit_z.astype(int)+hit_m.astype(int)+hit_i.astype(int)
+    return dict(Z=Z, M=M, bounds=(lo_in, hi_in, lo_out, hi_out), hit_z=hit_z,
+                hit_m=hit_m, hit_iqr=hit_i, consistent=hits >= 2, single=hits == 1)
 
-
-# ---------- Формулы (19)-(20): экстраполяция тренда и точность ----------
 def extrapolate(train_years, train_y, pred_years):
-    fit = trend_fit(train_years, train_y)                       # (19)
-    yhat = fit["a0"] + fit["a1"] * np.asarray(pred_years, float)
-    return fit, yhat
+    """Формула (19): экстраполяция линейного тренда за пределы обучающего периода."""
+    fit = trend_fit(train_years, train_y)
+    return fit, fit["a0"]+fit["a1"]*np.asarray(pred_years, float)
 
+def prediction_interval(fit, years, alpha=None):
+    """95 %-й предсказательный интервал для отдельного наблюдения (obs_ci), [22; 23]."""
+    alpha = CFG["alpha"] if alpha is None else alpha
+    X = sm.add_constant(np.asarray(years, float), has_constant="add")
+    pr = fit["ols"].get_prediction(X).summary_frame(alpha=alpha)
+    return pr["mean"].values, pr["obs_ci_lower"].values, pr["obs_ci_upper"].values
 
-def accuracy_metrics(y_true, y_pred):                            # (20)
-    y_true = np.asarray(y_true, float); y_pred = np.asarray(y_pred, float)
-    e = y_true - y_pred
-    mae = np.abs(e).mean()
-    rmse = math.sqrt((e ** 2).mean())
-    mape = np.abs(e / y_true).mean() * 100.0
-    return dict(MAE=mae, RMSE=rmse, MAPE=mape)
-
+def accuracy_metrics(y_true, y_pred):
+    """Формула (20): MAE, RMSE, MAPE [17]."""
+    y_true = np.asarray(y_true, float)
+    e = y_true-np.asarray(y_pred, float)
+    return dict(MAE=np.abs(e).mean(), RMSE=math.sqrt((e**2).mean()),
+                MAPE=np.abs(e/y_true).mean()*100.0)
 
 def baseline_last3(train_y, horizon):
-    """Ориентир 'среднее последних трёх лет'."""
+    """Ориентир: среднее последних трёх лет обучающей части."""
     return np.repeat(np.asarray(train_y, float)[-3:].mean(), horizon)
 
-
 def full_row_metrics(wide, w0, w1):
-    """Все метрики этапа E для одного ряда (страна × культура) в окне [w0, w1]."""
-    g = wide[(wide["year"] >= w0) & (wide["year"] <= w1)]
-    g = g.dropna(subset=["yield_t_ha"])
-    yrs = g["year"].values.astype(float)
-    y = g["yield_t_ha"].values.astype(float)
-    n = len(y)
-    if n < 10:
+    """Все метрики этапа E для ряда (страна x культура) в окне [w0, w1]; wide содержит столбец year."""
+    g = wide[(wide["year"] >= w0) & (wide["year"] <= w1)].dropna(subset=["yield_t_ha"])
+    yrs = g["year"].values.astype(float); y = g["yield_t_ha"].values.astype(float)
+    if len(y) < CFG["min_years"]:
         return None
-    var0 = variation(y)                                          # V по исходному ряду
-    fit, d = detrended_pct(yrs, y)
-    vard = variation(d)
-    an = anomaly_flags(d)
-    f = f_test_halves(d)
-    flagA = (g["flag"] == "A").mean() if "flag" in g else np.nan
-    return dict(n=n, mean=var0["mean"], a1=fit["a1"], R2=fit["R2"], p_trend=fit["p"],
+    var0 = variation(y); fit, d = detrended_pct(yrs, y)
+    vard = variation(d); an = anomaly_flags(d); f = f_test_halves(d)
+    return dict(n=len(y), mean=var0["mean"], a1=fit["a1"], R2=fit["R2"], p_trend=fit["p"],
                 V_raw=var0["V"], s_det=vard["s"], MAD=vard["MAD"], IQR=vard["IQR"],
                 n_anom=int(an["consistent"].sum()), n_single=int(an["single"].sum()),
-                F=f["F"], pF=f["p"], shareA=flagA, years=g["year"].tolist())
+                F=f["F"], pF=f["p"], s1=f["s1"], s2=f["s2"],
+                shareA=float((g["flag"] == "A").mean()), years=g["year"].tolist())

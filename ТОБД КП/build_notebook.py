@@ -1,25 +1,32 @@
 # -*- coding: utf-8 -*-
-"""Сборка kp_yield_analysis.ipynb (разделы A-K практической части)."""
-import json, sys
+"""Сборка kp_yield_analysis.ipynb (разделы A-K практической части) и kp_core.py.
 
-CROP_RU = {"Wheat": "пшеница", "Barley": "ячмень", "Maize (corn)": "кукуруза"}
+Единственный источник текста и кода ноутбука — строка SRC ниже (формат ячеек «# %%»,
+как в jupytext): `# %% [markdown]` — текстовая ячейка (строки с префиксом «# »),
+`# %%` — ячейка кода, `# %% core` — ячейка кода, которая дополнительно попадает в kp_core.py.
 
-def md(s): return {"cell_type": "markdown", "metadata": {}, "source": s.strip("\n").splitlines(keepends=True)}
-def code(s): return {"cell_type": "code", "metadata": {}, "execution_count": None, "outputs": [],
-                     "source": s.strip("\n").splitlines(keepends=True)}
+    python build_notebook.py              # собрать ноутбук (без выводов) и kp_core.py
+    python build_notebook.py --execute    # собрать и выполнить («Restart & Run All»)
+"""
+import json, os, sys
 
-cells = []
+HERE = os.path.dirname(os.path.abspath(__file__))
+NB_PATH = os.path.join(HERE, "kp_yield_analysis.ipynb")
+CORE_PATH = os.path.join(HERE, "kp_core.py")
 
-cells.append(md("""
-# Практическая часть курсового проекта (Главы 2–3). Анализ урожайности зерновых по данным FAOSTAT
+SRC = r'''
+# %% [markdown]
+# # Практическая часть курсового проекта (Главы 2–3). Анализ урожайности зерновых по данным FAOSTAT
+#
+# Тема: «Визуализация и анализ больших данных мониторинга урожайности в АПК на Python». Разделы A–K соответствуют этапам работы и главам 2–3 проекта. Применяется только описательная статистика (pandas, numpy, scipy.stats, matplotlib, seaborn; `statsmodels.OLS` — лишь как инструмент подгонки линейного тренда по формулам (11)–(13)); модели машинного обучения не используются. Исходный CSV не изменяется. Итоговый набор рядов определяется критериями раздела F из заданного списка стран и культур; главный ряд — Россия, пшеница; итоговое окно 1992–2024 гг. (n = 33).
+#
+# Порядок работы: «Restart & Run All». Все параметры собраны в конфигурации раздела A, функции расчётов определены там же.
 
-Разделы A–K соответствуют этапам задания; заголовки согласованы с главами 2–3. Только описательная статистика (pandas, numpy, scipy.stats, matplotlib, seaborn, statsmodels.OLS для подгонки тренда); ML-модели не применяются. Итоговый набор: 5 стран × 3 культуры, главный ряд — Россия/пшеница, окно 1992–2024 гг. (n = 33). Исходный CSV не изменяется.
-"""))
+# %% [markdown]
+# ## Раздел A. Настройка: пути, версии, конфигурация, функции
 
-# ---------------- A ----------------
-cells.append(md("## Раздел A. Настройка: пути, версии, конфиг, функции"))
-cells.append(code("""
-import os, sys, re, time, math, platform
+# %%
+import os, sys, re, time, math, platform, json
 import numpy as np
 import pandas as pd
 from scipy import stats
@@ -28,14 +35,16 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 import seaborn as sns
 import statsmodels.api as sm
+import scipy, pyarrow
+from IPython.display import display, Markdown
 
 print("python", sys.version.split()[0], "|", platform.platform())
-import scipy
-for m, ver in ((np, np.__version__), (pd, pd.__version__), (scipy, scipy.__version__),
-               (matplotlib, matplotlib.__version__), (sns, sns.__version__), (sm, sm.__version__)):
-    print(f"{m.__name__:12s} {ver}")
+for m in (np, pd, scipy, matplotlib, sns, sm, pyarrow):
+    print(f"{m.__name__:12s} {m.__version__}")
 
-BASE = os.path.abspath(os.curdir)
+# %% core
+# --- Пути, конфигурация, справочные словари ---
+BASE = os.path.dirname(os.path.abspath(__file__)) if "__file__" in globals() else os.path.abspath(os.curdir)
 DATA_DIR = os.path.join(BASE, "data")
 INTERIM = os.path.join(DATA_DIR, "interim")
 TABLES = os.path.join(BASE, "outputs", "tables")
@@ -45,37 +54,60 @@ for d in (INTERIM, TABLES, FIGURES):
 CSV_MAIN = os.path.join(DATA_DIR, "Production_Crops_Livestock_E_All_Data_Normalized.csv")
 
 CFG = {
-    "elements": {5412: "yield_kg_ha", 5312: "area_ha", 5510: "production_t"},
+    "elements": {5412: "yield_raw", 5312: "area_ha", 5510: "production_t"},
+    "yield_divisor": None,                    # переход к т/га: определяется в разделе B (1000 для кг/га, 10 000 для гг/га)
     "window_full": (1961, 2024), "window_recent": (1992, 2024),
-    "window_final": (1992, 2024),                       # n = 33, согласовано с гл. 1
+    "window_final": (1992, 2024),             # n = 33, согласовано с гл. 1
+    "window_probe": (2000, 2024),             # проверка чувствительности к началу окна
     "split_halves_rule": "первые 16 лет против последних 17 (при n = 33)",
     "train": (1992, 2019), "holdout": (2020, 2024), "forecast": (2025, 2026),
-    "z_threshold": 3.5, "iqr_k_inner": 1.5, "iqr_k_outer": 3.0,
+    "z_classic": 3.0, "z_threshold": 3.5, "iqr_k_inner": 1.5, "iqr_k_outer": 3.0,
     "flag_A_share_min": 0.90, "agg_area_code_min": 5000,
-    "consistency_tol": 0.01, "dpi": 220,
+    "consistency_tol": 0.01, "min_years": 10, "alpha": 0.05, "dpi": 220,
 }
-FINAL = {"areas": ["Russian Federation", "Kazakhstan", "France",
-                   "United States of America", "China"],
+# FINAL — заданный список кандидатов; какие из них войдут в анализ, определяют критерии раздела F.
+FINAL = {"areas": ["Russian Federation", "Kazakhstan", "France", "United States of America", "China"],
          "items": ["Wheat", "Barley", "Maize (corn)"],
          "main_row": ("Russian Federation", "Wheat")}
+POOL_AREAS = ["Russian Federation", "Kazakhstan", "Ukraine", "Belarus", "Poland", "Germany",
+              "France", "United States of America", "Canada", "India", "China", "Argentina",
+              "Australia", "Türkiye"]
+POOL_ITEMS = list(FINAL["items"])
+
+CROP_RU = {"Wheat": "пшеница", "Barley": "ячмень", "Maize (corn)": "кукуруза"}
+AREA_RU = {"Russian Federation": "Россия", "Kazakhstan": "Казахстан", "Ukraine": "Украина",
+           "Belarus": "Беларусь", "Poland": "Польша", "Germany": "Германия", "France": "Франция",
+           "United States of America": "США", "Canada": "Канада", "India": "Индия", "China": "Китай",
+           "Argentina": "Аргентина", "Australia": "Австралия", "Türkiye": "Турция"}
+AREA_CODE2 = {"Russian Federation": "RU", "Kazakhstan": "KZ", "Ukraine": "UA", "Belarus": "BY",
+              "Poland": "PL", "Germany": "DE", "France": "FR", "United States of America": "US",
+              "Canada": "CA", "India": "IN", "China": "CN", "Argentina": "AR", "Australia": "AU",
+              "Türkiye": "TR"}
+def ru(area): return AREA_RU.get(area, area)
+def ru_crop(item): return CROP_RU.get(item, item)
+def fm(x, nd=1):
+    """Число с десятичной запятой (для текста на русском)."""
+    return f"{x:.{nd}f}".replace(".", ",")
+def fk(x):
+    """Целое число с пробелом в качестве разделителя разрядов."""
+    return format(x, ",.0f").replace(",", " ")
 
 USECOLS = ["Area Code", "Area", "Item Code", "Item", "Element Code",
            "Year Code", "Unit", "Value", "Flag"]
 DTYPES = {"Area": "category", "Item": "category", "Unit": "category", "Flag": "category",
           "Element Code": "int16", "Item Code": "int16", "Year Code": "int16", "Value": "float32"}
-"""))
-cells.append(code("""
-# --- Функции этапов B-D ---
+
+# %% core
+# --- Функции этапов B–D: загрузка, справочники, перевод единиц ---
 def verify_item_codes(path=os.path.join(DATA_DIR, "Production_Crops_Livestock_E_ItemCodes.csv")):
-    \"\"\"Подтверждение кодов зерновых культур по справочнику ItemCodes.csv.\"\"\"
-    keywords = [r"^Wheat\\b", r"^Barley\\b", r"^Maize\\b", r"^Rice \\(Paddy\\)", r"^Rye\\b",
-                r"^Oats\\b", r"^Sorghum\\b", r"^Millet\\b", r"^Cereals\\b", r"^Triticale\\b",
-                r"^Buckwheat\\b"]
+    """Подтверждение кодов зерновых культур по справочнику ItemCodes.csv."""
+    keywords = [r"^Wheat\b", r"^Barley\b", r"^Maize\b", r"^Rice\b", r"^Rye\b", r"^Oats\b",
+                r"^Sorghum\b", r"^Millet\b", r"^Cereals\b", r"^Triticale\b", r"^Buckwheat\b"]
     rows = []
     with open(path, encoding="utf-8-sig") as f:
         f.readline()
         for line in f:
-            parts = line.rstrip("\\n").split(",")
+            parts = line.rstrip("\n").split(",")
             if len(parts) < 3:
                 continue
             try:
@@ -87,14 +119,24 @@ def verify_item_codes(path=os.path.join(DATA_DIR, "Production_Crops_Livestock_E_
                 rows.append({"code": c, "name": name})
     return pd.DataFrame(rows)
 
+def csv_is_real(path):
+    """True, если по пути лежит настоящий CSV, а не Git LFS-указатель (~130 байт)."""
+    if not os.path.exists(path):
+        return False
+    with open(path, "rb") as f:
+        head = f.read(64)
+    return (not head.startswith(b"version https://git-lfs")) and os.path.getsize(path) > 10_000_000
+
 def load_cereals(csv_path=CSV_MAIN, chunksize=500_000):
-    \"\"\"Этап B: чтение чанками, usecols+dtype, фильтрация по КОДАМ элементов и культур.\"\"\"
-    t0 = time.time(); scanned = 0; chunks = []
+    """Этап B: чтение чанками, usecols+dtype, фильтрация по КОДАМ элементов и культур."""
+    t0 = time.time(); scanned = 0; chunks = []; units = {}
     for ch in pd.read_csv(csv_path, usecols=USECOLS, dtype=DTYPES, chunksize=chunksize):
         scanned += len(ch)
         sel = ch[ch["Element Code"].isin(CFG["elements"].keys())]
         if len(sel):
             chunks.append(sel)
+            for ec, un in sel[["Element Code", "Unit"]].drop_duplicates().itertuples(index=False):
+                units.setdefault(int(ec), set()).add(str(un))
     raw = pd.concat(chunks, ignore_index=True)
     cereal_codes = set(verify_item_codes()["code"])
     cereals = raw[raw["Item Code"].isin(cereal_codes)].copy()
@@ -106,44 +148,82 @@ def load_cereals(csv_path=CSV_MAIN, chunksize=500_000):
         cereals[c] = cereals[c].astype("category")
     cereals["year"] = cereals["year"].astype("int16")
     cereals["value"] = cereals["value"].astype("float32")
-    meta = {"rows_total_scanned": scanned, "rows_elements": len(raw),
-            "rows_cereals": len(cereals), "seconds": round(time.time() - t0, 1)}
+    meta = {"mode": "csv", "rows_total_scanned": scanned, "rows_elements": len(raw),
+            "rows_cereals": len(cereals), "seconds": round(time.time() - t0, 1),
+            "units": {str(k): sorted(v) for k, v in units.items()}}
     return cereals.reset_index(drop=True), meta
 
+def load_cached():
+    """Запасной путь, если CSV недоступен (например, не скачан объект Git LFS): кэш предыдущего прогона."""
+    p = os.path.join(INTERIM, "cereals.parquet"); m = os.path.join(INTERIM, "load_meta.json")
+    if not (os.path.exists(p) and os.path.exists(m)):
+        raise FileNotFoundError("Нет ни исходного CSV, ни кэша data/interim (cereals.parquet, load_meta.json)")
+    with open(m, encoding="utf-8") as f:
+        meta = json.load(f)
+    meta["mode"] = "cache"
+    cached = pd.read_parquet(p)
+    if "yield_kg_ha" in set(cached["element"].astype(str)):      # имя элемента в кэше прежней версии ноутбука
+        cached["element"] = cached["element"].astype(str).replace({"yield_kg_ha": "yield_raw"}).astype("category")
+    return cached, meta
+
+def units_divisor(unit_str):
+    """Делитель для перевода урожайности в т/га по названию единицы: кг/га -> 1000, гг/га -> 10 000."""
+    u = str(unit_str).lower()
+    if "kg" in u:
+        return 1000
+    if "hg" in u:
+        return 10000
+    raise ValueError(f"Неизвестная единица урожайности: {unit_str!r}")
+
+def infer_yield_divisor(df):
+    """Делитель по данным: медиана отношения урожайности (исх. ед.) к производству/площади (т/га) по (1)."""
+    w = df.assign(element=df["element"].astype(str)).pivot_table(
+        index=["area", "item", "year"], columns="element", values="value", aggfunc="first", observed=True)
+    w = w.dropna(subset=["yield_raw", "area_ha", "production_t"])
+    w = w[(w["area_ha"] > 0) & (w["production_t"] > 0) & (w["yield_raw"] > 0)]
+    ratio = float((w["yield_raw"] / (w["production_t"] / w["area_ha"])).median())
+    div = 10 ** int(round(math.log10(ratio)))
+    if abs(ratio / div - 1) > 0.05:
+        raise ValueError(f"Не удалось определить единицу урожайности: медиана отношения = {fm(ratio, 1)}")
+    return div
+
 def aggregate_mask(names, min_code=None):
-    \"\"\"Агрегаты (World, Asia, EU...): Area Code >= 5000 по справочнику AreaCodes.csv.\"\"\"
+    """Агрегаты (World, Asia, EU...): Area Code >= 5000 по справочнику AreaCodes.csv."""
     min_code = CFG["agg_area_code_min"] if min_code is None else min_code
     codes = pd.read_csv(os.path.join(DATA_DIR, "Production_Crops_Livestock_E_AreaCodes.csv"))
     agg_names = set(codes.loc[codes["Area Code"] >= min_code, "Area"])
     return set(n for n in set(names) if n in agg_names), agg_names
 
 def pivot_series(df, area, item):
-    \"\"\"Широкий ряд год -> yield/area/production + флаг; т/га по формуле (2).\"\"\"
-    g = df[(df["area"] == area) & (df["item"] == item)]
-    wide = g.pivot_table(index="year", columns="element", values="value",
-                         aggfunc="first", observed=False)
-    gy = g[g["element"] == "yield_kg_ha"]
-    wide["flag"] = gy.groupby("year", observed=True)["flag"].first()
+    """Широкий ряд год -> yield/area/production + флаг; т/га по формуле (2)."""
+    g = df[(df["area"] == area) & (df["item"] == item)].copy()
+    g["element"] = g["element"].astype(str)
+    wide = g.pivot_table(index="year", columns="element", values="value", aggfunc="first")
+    wide.columns.name = None
+    gy = g[g["element"] == "yield_raw"]
+    wide["flag"] = gy.groupby("year")["flag"].first().astype(object)
     for c in CFG["elements"].values():
         if c not in wide.columns:
             wide[c] = np.nan
-    wide["yield_t_ha"] = wide["yield_kg_ha"] / 1000.0   # (2): Unit = kg/ha
+    wide["yield_t_ha"] = wide["yield_raw"] / CFG["yield_divisor"]   # (2)
     return wide.sort_index()
-"""))
-cells.append(code("""
-# --- Статистические функции: формулы (4)-(20) ---
+
+# %% core
+# --- Статистические функции: формулы (4)–(20) ---
 def dynamics(y):
-    \"\"\"Формулы (4)-(7): цепные/базисные приросты и темпы, средние показатели.\"\"\"
-    y = np.asarray(y, float)
-    res = dict(n=len(y), mean=y.mean(), d_chain_mean=np.diff(y).mean(),
-               d_base_last=y[-1]-y[0], delta_avg=(y[-1]-y[0])/(len(y)-1),
-               T_avg=(y[-1]/y[0])**(1.0/(len(y)-1))*100.0)
-    det = dict(dy_chain=np.diff(y), dy_base=y[1:]-y[0],
-               tr_chain=y[1:]/y[:-1]*100.0, tr_base=y[1:]/y[0]*100.0)
+    """Формулы (4)–(7): приросты, темпы роста и прироста, средние показатели."""
+    y = np.asarray(y, float); n = len(y)
+    res = dict(n=n, mean=y.mean(), d_chain_mean=np.diff(y).mean(),
+               d_base_last=y[-1]-y[0], delta_avg=(y[-1]-y[0])/(n-1),
+               T_avg=(y[-1]/y[0])**(1.0/(n-1))*100.0)                 # (7)
+    det = dict(dy_chain=np.diff(y), dy_base=y[1:]-y[0],                # (4)
+               tr_chain=y[1:]/y[:-1]*100.0, tr_base=y[1:]/y[0]*100.0)  # (5)
+    det["tp_chain"] = det["tr_chain"] - 100.0                          # (6)
+    det["tp_base"] = det["tr_base"] - 100.0
     return res, det
 
 def variation(y):
-    \"\"\"Формулы (8)-(10): s, V (%), R, MAD, IQR.\"\"\"
+    """Формулы (8)–(10): s, V (%), R, MAD, IQR."""
     y = np.asarray(y, float)
     q1, q3 = np.percentile(y, [25, 75]); med = np.median(y)
     return dict(mean=y.mean(), s=y.std(ddof=1), median=med,
@@ -151,7 +231,7 @@ def variation(y):
                 MAD=np.median(np.abs(y-med)), IQR=q3-q1)
 
 def trend_fit(years, y):
-    \"\"\"Формулы (11)-(13): OLS-тренд a0 + a1*t, R^2 (statsmodels.OLS).\"\"\"
+    """Формулы (11)–(13): линейный тренд a0 + a1*t по МНК (statsmodels.OLS), R^2."""
     x = np.asarray(years, float); yy = np.asarray(y, float)
     X = sm.add_constant(x); ols = sm.OLS(yy, X).fit()
     yhat = ols.predict(X)
@@ -160,24 +240,29 @@ def trend_fit(years, y):
                 p=ols.pvalues[1], se=ols.bse[1], yhat=yhat, ols=ols)
 
 def detrended_pct(years, y):
-    \"\"\"Формула (14): относительные отклонения от тренда, %.\"\"\"
+    """Формула (14): относительные отклонения от тренда, %."""
     fit = trend_fit(years, y)
     d = (np.asarray(y, float)-fit["yhat"])/fit["yhat"]*100.0
     return fit, d
 
 def f_test_halves(d, split_idx=None):
-    \"\"\"Формула (15): F-критерий равенства дисперсий по половинам периода.\"\"\"
+    """Формула (15): F = s1^2 / s2^2 (первая половина периода к второй), двусторонний p-value.
+
+    Критерий предполагает нормальность отклонений (оговорка авторов [5]); результат — ориентир.
+    """
     d = np.asarray(d, float); n = len(d)
     if split_idx is None:
-        split_idx = n//2                     # правило из CFG["split_halves_rule"]
-    s1, s2 = d[:split_idx].std(ddof=1), d[split_idx:].std(ddof=1)
-    F = max(s1, s2)**2/min(s1, s2)**2
-    df1, df2 = (split_idx-1, n-split_idx-1) if s1 >= s2 else (n-split_idx-1, split_idx-1)
-    p = 2*min(stats.f.sf(F, df1, df2), 1.0)
-    return dict(F=F, p=p, df1=df1, df2=df2, s1=s1, s2=s2, split=split_idx)
+        split_idx = n // 2                       # правило из CFG["split_halves_rule"]
+    a, b = d[:split_idx], d[split_idx:]
+    s1, s2 = a.std(ddof=1), b.std(ddof=1)
+    F = s1**2 / s2**2
+    df1, df2 = len(a)-1, len(b)-1
+    p = min(1.0, 2*min(stats.f.cdf(F, df1, df2), stats.f.sf(F, df1, df2)))
+    return dict(F=F, p=p, df1=df1, df2=df2, s1=s1, s2=s2, split=split_idx,
+                direction="слабее" if s2 < s1 else "сильнее")   # колебания во 2-й половине относительно 1-й
 
 def anomaly_flags(d):
-    \"\"\"Формулы (16)-(18): Z (|Z|>3), модифицированная Z (|M|>3.5), границы IQR (k=1.5).\"\"\"
+    """Формулы (16)–(18): Z (|Z| > z_classic), модифицированная Z (|M| > z_threshold), границы IQR."""
     d = np.asarray(d, float)
     Z = (d-d.mean())/d.std(ddof=1)                                           # (16)
     med = np.median(d); mad = np.median(np.abs(d-med))
@@ -185,7 +270,7 @@ def anomaly_flags(d):
     q1, q3 = np.percentile(d, [25, 75]); iqr = q3-q1
     lo_in = q1-CFG["iqr_k_inner"]*iqr; hi_in = q3+CFG["iqr_k_inner"]*iqr
     lo_out = q1-CFG["iqr_k_outer"]*iqr; hi_out = q3+CFG["iqr_k_outer"]*iqr   # (18)
-    hit_z = np.abs(Z) > 3.0
+    hit_z = np.abs(Z) > CFG["z_classic"]
     hit_m = np.abs(M) > CFG["z_threshold"]
     hit_i = (d < lo_in) | (d > hi_in)
     hits = hit_z.astype(int)+hit_m.astype(int)+hit_i.astype(int)
@@ -193,629 +278,1013 @@ def anomaly_flags(d):
                 hit_m=hit_m, hit_iqr=hit_i, consistent=hits >= 2, single=hits == 1)
 
 def extrapolate(train_years, train_y, pred_years):
-    \"\"\"Формула (19): экстраполяция линейного тренда.\"\"\"
+    """Формула (19): экстраполяция линейного тренда за пределы обучающего периода."""
     fit = trend_fit(train_years, train_y)
     return fit, fit["a0"]+fit["a1"]*np.asarray(pred_years, float)
 
+def prediction_interval(fit, years, alpha=None):
+    """95 %-й предсказательный интервал для отдельного наблюдения (obs_ci), [22; 23]."""
+    alpha = CFG["alpha"] if alpha is None else alpha
+    X = sm.add_constant(np.asarray(years, float), has_constant="add")
+    pr = fit["ols"].get_prediction(X).summary_frame(alpha=alpha)
+    return pr["mean"].values, pr["obs_ci_lower"].values, pr["obs_ci_upper"].values
+
 def accuracy_metrics(y_true, y_pred):
-    \"\"\"Формула (20): MAE, RMSE, MAPE [17].\"\"\"
-    e = np.asarray(y_true, float)-np.asarray(y_pred, float)
+    """Формула (20): MAE, RMSE, MAPE [17]."""
+    y_true = np.asarray(y_true, float)
+    e = y_true-np.asarray(y_pred, float)
     return dict(MAE=np.abs(e).mean(), RMSE=math.sqrt((e**2).mean()),
                 MAPE=np.abs(e/y_true).mean()*100.0)
 
 def baseline_last3(train_y, horizon):
-    \"\"\"Ориентир: среднее последних трёх лет обучающей части.\"\"\"
+    """Ориентир: среднее последних трёх лет обучающей части."""
     return np.repeat(np.asarray(train_y, float)[-3:].mean(), horizon)
 
 def full_row_metrics(wide, w0, w1):
-    \"\"\"Все метрики этапа E для ряда (страна x культура) в окне [w0, w1].\"\"\"
+    """Все метрики этапа E для ряда (страна x культура) в окне [w0, w1]; wide содержит столбец year."""
     g = wide[(wide["year"] >= w0) & (wide["year"] <= w1)].dropna(subset=["yield_t_ha"])
     yrs = g["year"].values.astype(float); y = g["yield_t_ha"].values.astype(float)
-    if len(y) < 10:
+    if len(y) < CFG["min_years"]:
         return None
     var0 = variation(y); fit, d = detrended_pct(yrs, y)
     vard = variation(d); an = anomaly_flags(d); f = f_test_halves(d)
     return dict(n=len(y), mean=var0["mean"], a1=fit["a1"], R2=fit["R2"], p_trend=fit["p"],
                 V_raw=var0["V"], s_det=vard["s"], MAD=vard["MAD"], IQR=vard["IQR"],
                 n_anom=int(an["consistent"].sum()), n_single=int(an["single"].sum()),
-                F=f["F"], pF=f["p"], shareA=float((g["flag"] == "A").mean()),
-                years=g["year"].tolist())
+                F=f["F"], pF=f["p"], s1=f["s1"], s2=f["s2"],
+                shareA=float((g["flag"] == "A").mean()), years=g["year"].tolist())
 
+# %%
+# --- Оформление результатов: рисунки, таблицы, текст из расчётов ---
 import base64, io as _io
-from IPython.display import display
+ARTIFACTS = {"tables": [], "figures": []}
+
 def fig_save(fig, name):
-    path = os.path.join(FIGURES, name+".png")
+    """Сохраняет рисунок в outputs/figures и показывает его в ноутбуке."""
+    path = os.path.join(FIGURES, name + ".png")
     fig.savefig(path, dpi=CFG["dpi"], bbox_inches="tight")
-    buf = _io.BytesIO(); fig.savefig(buf, format="png", dpi=110, bbox_inches="tight"); buf.seek(0)
+    buf = _io.BytesIO(); fig.savefig(buf, format="png", dpi=110, bbox_inches="tight")
     plt.close(fig)
-    display({"image/png": base64.b64encode(buf.read()).decode(), "text/plain": path}, raw=True)
-    return path
+    ARTIFACTS["figures"].append(name + ".png")
+    display({"image/png": base64.b64encode(buf.getvalue()).decode(), "text/plain": f"<{name}.png>"}, raw=True)
+
+def save_tab(df, name, index=False):
+    """Сохраняет таблицу в outputs/tables и возвращает её (для вывода в ячейке)."""
+    df.to_csv(os.path.join(TABLES, name + ".csv"), index=index)
+    ARTIFACTS["tables"].append(name + ".csv")
+    return df
+
+def say(text):
+    """Выводит абзац текста, сформированный по результатам расчёта."""
+    display(Markdown(text))
 
 plt.rcParams.update({"figure.dpi": 110, "axes.grid": True, "grid.alpha": 0.3,
                      "font.size": 10, "axes.unicode_minus": False})
-PALETTE = ["black", "0.45", "0.7", (0.2, 0.2, 0.6), (0.6, 0.1, 0.1)]
+PALETTE = ["black", "0.35", "0.55", "0.15", "0.7"]
+LINESTYLES = ["-", "--", "-.", ":", (0, (5, 1))]
 MARKERS = ["o", "s", "^", "D", "v"]
-CROP_RU = {"Wheat": "пшеница", "Barley": "ячмень", "Maize (corn)": "кукуруза"}
-"""))
 
-# ---------------- B ----------------
-cells.append(md("""
-## Раздел B. Загрузка и структурирование данных (Глава 2.1)
+# %% [markdown]
+# ## Раздел B. Загрузка и структурирование данных (Глава 2.1)
+#
+# Цель — экономный срез набора FAOSTAT [13] без чтения всех 545 МБ в память (в первичном осмотре `faostat_first_look.ipynb` полный импорт требовал ~2,3 ГБ ОЗУ). Применены приёмы п. 1.3 [18; 19]: `usecols`, `dtype` (`category` для текстовых столбцов, `int16`/`float32`), чтение чанками с фильтрацией. Альтернатива локальному CSV — пакет `faostat` [20] для обращения к базе FAO напрямую; здесь он не используется, поскольку данные уже выгружены. Фильтрация выполняется по кодам элементов: 5412 — урожайность, 5312 — убранная площадь, 5510 — производство; по названию фильтровать нельзя, так как названия в `Elements.csv` повторяются. Коды зерновых подтверждаются по `ItemCodes.csv`.
+#
+# Единица урожайности не принимается на веру: делитель в формуле (2) определяется по данным (столбец `Unit` и сверка с отношением производства к площади по формуле (1)). Если исходный CSV недоступен (например, не скачан объект Git LFS), используется кэш предыдущего прогона — `data/interim/cereals.parquet` и `load_meta.json`; режим загрузки указан в таблице 2.1. На выходе: срез данных, таблицы 2.1–2.2.
 
-Цель — экономный срез набора FAOSTAT [20] без чтения всех 545 МБ в память (в первичном осмотре `faostat_first_look.ipynb` полный импорт требовал ~2,3 ГБ RAM). Применены приёмы п. 1.3: `usecols`, `dtype` (`category` для текстовых столбцов, `int16`/`float32`), чтение чанками с фильтрацией. Альтернатива локальному CSV — пакет `faostat` [20] для запросов напрямую к базе FAO; здесь не используется, данные уже выгружены. Фильтрация по кодам элементов: 5412 — урожайность (kg/ha), 5312 — убранная площадь (ha), 5510 — производство (t); по названию фильтровать нельзя (названия дублируются). Коды зерновых подтверждаются по `ItemCodes.csv`. На выходе: `data/interim/cereals.parquet`, таблицы 2.1–2.2.
-"""))
-cells.append(code("""
+# %%
 codes = verify_item_codes()
-codes.head(15)
-"""))
-cells.append(code("""
-check = {int(r.code): r["name"] for _, r in codes.iterrows() if r.code in (15, 44, 56, 27)}
-print("Сверка с ориентирами задания:", check)
-print("Всего кодов зерновых в справочнике:", len(codes))
-"""))
-cells.append(code("""
-df, meta = load_cereals()
-mem_cut_mb = df.memory_usage(deep=False).sum()/1e6
-print(meta); print(f"Память среза: {mem_cut_mb:.1f} МБ")
-df.to_parquet(os.path.join(INTERIM, "cereals.parquet"))
-"""))
-cells.append(md("""
-Таблица 2.1 показывает эффект структурирования: объём данных сокращён более чем на порядок (оценка памяти полного импорта — из первичного осмотра).
+codes
 
-Таблица 2.1 – Эффективность загрузки данных
-"""))
-cells.append(code("""
+# %%
+expected = {15: "Wheat", 44: "Barley", 56: "Maize (corn)", 27: "Rice"}
+found = {int(r.code): r["name"] for _, r in codes.iterrows() if int(r.code) in expected}
+for c, n in expected.items():
+    print(f"код {c:>3}: ожидается «{n}» ->", found.get(c, "НЕ НАЙДЕН в справочнике"))
+print("Всего кодов зерновых в справочнике:", len(codes))
+
+# %%
+CSV_OK = csv_is_real(CSV_MAIN)
+if CSV_OK:
+    df, meta = load_cereals()
+    df.to_parquet(os.path.join(INTERIM, "cereals.parquet"))
+    with open(os.path.join(INTERIM, "load_meta.json"), "w", encoding="utf-8") as f:
+        json.dump(meta, f, ensure_ascii=False, indent=1)
+else:
+    df, meta = load_cached()
+    print("ВНИМАНИЕ: исходный CSV недоступен (Git LFS-указатель или файл отсутствует). "
+          "Использован кэш предыдущего полного прогона: data/interim/cereals.parquet.")
+
+CFG["yield_divisor"] = infer_yield_divisor(df)
+unit_txt = (meta.get("units") or {}).get("5412")
+if unit_txt:
+    assert units_divisor(unit_txt[0]) == CFG["yield_divisor"], \
+        f"Unit={unit_txt} не согласуется с отношением урожайности к производству/площади"
+mem_cut_mb = df.memory_usage(deep=False).sum()/1e6
+print("Режим загрузки:", meta["mode"], "| Unit урожайности:", unit_txt or "не читался (кэш)",
+      "| делитель в (2):", CFG["yield_divisor"])
+print({k: v for k, v in meta.items() if k not in ("units", "note", "source")})
+print(f"Память среза: {fm(mem_cut_mb, 1)} МБ")
+
+# %% [markdown]
+# Таблица 2.1 – Эффективность загрузки данных
+
+# %%
 tab21 = pd.DataFrame({
-    "Показатель": ["Всего строк исходного файла", "Строк после фильтра по элементам",
+    "Показатель": ["Режим загрузки", "Всего строк исходного файла", "Строк после фильтра по элементам",
                    "Строк после фильтра по зерновым", "Столбцов сохранено",
-                   "Оценка памяти полного импорта, ГБ", "Память итогового среза, МБ", "Время чтения, с"],
-    "Значение": [f"{meta['rows_total_scanned']:,}", f"{meta['rows_elements']:,}",
-                 f"{meta['rows_cereals']:,}", len(USECOLS), "~2.3 (оценка осмотра)",
-                 f"{mem_cut_mb:.1f}", meta["seconds"]]})
-tab21.to_csv(os.path.join(TABLES, "tab21_load_effect.csv"), index=False)
-tab21
-"""))
-cells.append(md("""
-Структура набора и справочников — таблица 2.2. Единица урожайности в нормализованной выгрузке — кг/га (в исторических версиях FAO — hg/ha; перевод по формуле (2)). Флаги качества [21]: A — фактические, E — оценочные, I — нетипичные, M — отсутствуют, X — непредставленные, F — прогноз.
-"""))
-cells.append(code("""
+                   "Оценка памяти полного импорта, ГБ", "Память итогового среза, МБ",
+                   "Время чтения, с", "Делитель для перехода к т/га (2)"],
+    "Значение": ["исходный CSV, чтение чанками" if meta["mode"] == "csv"
+                 else "кэш предыдущего полного прогона (CSV недоступен)",
+                 f"{fk(meta['rows_total_scanned'])}", f"{fk(meta['rows_elements'])}",
+                 f"{fk(meta['rows_cereals'])}", len(USECOLS), "~2,3 (оценка первичного осмотра)",
+                 f"{fm(mem_cut_mb, 1)}",
+                 f"{meta['seconds']}" + ("" if meta["mode"] == "csv" else " (измерено в предыдущем прогоне)"),
+                 f"{fk(CFG['yield_divisor'])}"]})
+save_tab(tab21, "tab21_load_effect")
+
+# %% [markdown]
+# Объём данных после структурирования сократился более чем на порядок (таблица 2.1). Структура набора и справочников приведена в таблице 2.2. Значения флагов качества по `Flags.csv` [13]: A — официальные данные; E — оценка; I — значение, импутированное принимающей организацией; M — пропуск (данные не могут существовать); X — данные внешней организации. Единица урожайности определена автоматически (см. выше), формула (2) использует соответствующий делитель.
+#
+# Таблица 2.2 – Структура набора данных FAOSTAT
+
+# %%
 flags_ref = pd.read_csv(os.path.join(DATA_DIR, "Production_Crops_Livestock_E_Flags.csv"))
 print(flags_ref.to_string(index=False))
+unit_ru = {1000: "кг/га", 10000: "гг/га"}[CFG["yield_divisor"]]
 tab22 = pd.DataFrame({
     "Поле": ["Area Code / Area", "Item Code / Item", "Element Code / Element", "Year Code",
              "Unit", "Value", "Flag"],
     "Тип в срезе": ["int16 / category", "int16 / category", "int16 / category", "int16",
                     "category", "float32", "category"],
-    "Содержание": ["страна или регион-агрегат", "культура", "показатель (5412/5312/5510)",
-                   "год", "единица измерения", "значение", "флаг качества"],
-    "Справочник": ["AreaCodes.csv", "ItemCodes.csv", "Elements.csv", "-", "-", "-", "Flags.csv"]})
-tab22.to_csv(os.path.join(TABLES, "tab22_structure.csv"), index=False)
-tab22
-"""))
+    "Содержание": ["страна или регион-агрегат", "культура", "показатель (5412 / 5312 / 5510)",
+                   "год", f"единица измерения (урожайность — {unit_ru})", "значение", "флаг качества"],
+    "Справочник": ["AreaCodes.csv", "ItemCodes.csv", "Elements.csv", "–", "–", "–", "Flags.csv"]})
+save_tab(tab22, "tab22_structure")
 
-# ---------------- C ----------------
-cells.append(md("""
-## Раздел C. Аудит качества данных (Глава 2.2, задача 3)
+# %% [markdown]
+# ## Раздел C. Аудит качества данных (Глава 2.2, задача 3)
+#
+# Оцениваются: пропуски и нули `Value`; флаги по годам (отдельно 2024 г. — часто E); агрегаты (`Area Code` ≥ 5000) как проблема структуры набора; исторические сущности без непрерывного ряда (USSR, Czechoslovakia, Yugoslavia, Sudan (former), Ethiopia PDR; ряды стран-преемников начинаются с 1992 г.); согласованность показателей по формулам (1)–(2), которая заодно подтверждает единицу измерения. По методологии FAO урожайность в одних странах вычисляется из производства и площади, а в других публикуется отдельным показателем [6], поэтому согласованность проверяется, а не предполагается. Нули урожайности при нулевой площади трактуются как «культура не выращивалась». Итог: таблица 2.3, рисунок 2.1.
 
-Оцениваются: пропуски/нули `Value`; флаги по годам (отдельно 2024 — часто E); агрегаты (`Area Code` ≥ 5000) как проблема структуры; исторические сущности без непрерывного ряда (USSR, Czechoslovakia, Yugoslavia, Sudan (former), Ethiopia PDR; ряды преемников начинаются с 1992 г.); согласованность формул (1)–(2) с долей расхождений > 1 % — иллюстрация того, что FAO вычисляет урожайность отдельно [6]. Нули урожайности при нулевой площади трактуются как «культура не выращивалась». Итог: таблица 2.3, рисунок 2.1.
-"""))
-cells.append(code("""
+# %%
 agg_set, _ = aggregate_mask(df["area"].unique())
 hist = [a for a in df["area"].cat.categories if any(t in str(a) for t in
         ("USSR", "Czechoslov", "Yugoslavia", "(former)", "PDR", "Serbia and Montenegro",
          "Northern Vietnam", "Southern Yemen", "Pacific Trust"))]
-print("Агрегатов в срезе стран-кандидатов:", len(agg_set), "| примеры:", sorted(list(agg_set))[:6])
+print("Агрегатов среди единиц Area в срезе:", len(agg_set), "| примеры:", sorted(list(agg_set))[:6])
 print("Исторических сущностей:", len(hist), hist[:8])
 for a in ("Russian Federation", "Ukraine", "Kazakhstan"):
     print(f"{a}: первый год наблюдений {df[df.area == a]['year'].min()}")
-"""))
-cells.append(code("""
+
+# %%
 nan_share = df["value"].isna().mean()*100
 zero_share = (df["value"] == 0).mean()*100
 fl2024 = df[df.year == 2024]["flag"].value_counts(normalize=True)*100
 fl_all = df["flag"].value_counts(normalize=True).head(6)*100
-print(f"Пропуски Value: {nan_share:.2f}% | нули: {zero_share:.2f}%")
-print("Флаги 2024 г., %:\\n", fl2024.round(1).to_string())
-print("Флаги всего периода, %:\\n", fl_all.round(2).to_string())
-"""))
-cells.append(code("""
-# Согласованность (1)-(2): yield ? production/area, ряды кандидатов 1992-2024
-cand_areas = FINAL["areas"]
+print(f"Пропуски Value: {fm(nan_share, 2)}% | нули: {fm(zero_share, 2)}%")
+print("Флаги 2024 г., %:\n", fl2024.round(1).to_string())
+print("Флаги всего периода, %:\n", fl_all.round(2).to_string())
+
+# %%
+# Согласованность (1)–(2): урожайность (т/га) против производства / площади, ряды списка кандидатов 1992–2024
 cons_rows = []
-for a in cand_areas:
+for a in FINAL["areas"]:
     for it in FINAL["items"]:
         w = pivot_series(df, a, it)
-        g = w[(w.index >= 1992) & (w.index <= 2024)].dropna(subset=["yield_kg_ha", "area_ha", "production_t"])
-        ratio = g["production_t"]*1000.0/g["area_ha"]              # кг/га по (1)
-        rel = (ratio-g["yield_kg_ha"]).abs()/g["yield_kg_ha"]      # сравнение по (2)
+        g = w[(w.index >= 1992) & (w.index <= 2024)].dropna(subset=["yield_t_ha", "area_ha", "production_t"])
+        ratio = g["production_t"]/g["area_ha"]                     # т/га по (1)
+        rel = (ratio-g["yield_t_ha"]).abs()/g["yield_t_ha"]        # сравнение с (2)
         cons_rows.append({"area": a, "item": it, "n": len(g),
                           "share_diff_gt_1pct": (rel > CFG["consistency_tol"]).mean()*100,
                           "max_rel_diff_pct": rel.max()*100})
 cons = pd.DataFrame(cons_rows)
-print(cons.round(2).to_string(index=False))
-print(f"Средняя доля наблюдений с расхождением > 1%: {cons.share_diff_gt_1pct.mean():.1f}%")
-"""))
-cells.append(md("""
-Расхождения объясняются методологией FAO: урожайность публикуется как самостоятельный показатель, а не как деление производства на площадь [6]. Итог аудита — таблица 2.3 и рисунок 2.1.
-"""))
-cells.append(code("""
+print(cons.assign(area=cons["area"].map(ru), item=cons["item"].map(ru_crop)).round(2).to_string(index=False))
+share_diff = cons.share_diff_gt_1pct.mean(); max_diff = cons.max_rel_diff_pct.max()
+print(f"Средняя доля наблюдений с расхождением > 1%: {fm(share_diff, 1)}%")
+if share_diff == 0:
+    say(f"**Итог проверки.** Расхождений более 1 % не обнаружено ни в одном из {len(cons)} рядов "
+        f"(максимальное относительное расхождение {fm(max_diff, 2)} %). Для этих рядов урожайность FAOSTAT "
+        f"согласуется с отношением производства к убранной площади по формулам (1)–(2); проверка "
+        f"одновременно подтверждает выбранный делитель единицы измерения. Расхождения, о возможности "
+        f"которых говорит методология FAO [6], в выбранных рядах не проявились.")
+else:
+    say(f"**Итог проверки.** В среднем {fm(share_diff, 1)} % наблюдений расходятся с отношением производства к "
+        f"площади более чем на 1 % (максимум {fm(max_diff, 1)} %); при межстрановых сравнениях это необходимо "
+        f"учитывать [6].")
+
+# %% [markdown]
+# Таблица 2.3 – Показатели качества данных
+
+# %%
 tab23 = pd.DataFrame({
     "Показатель качества": ["Доля пропусков Value, %", "Доля нулевых Value, %",
         "Агрегатов среди единиц Area", "Исторических сущностей без непрерывного ряда",
-        "Средняя доля наблюдений кандидатов с расхождением (1)-(2) > 1 %, %",
-        "Доля флага E в 2024 г., %", "Нули урожайности при нулевой площади"],
-    "Значение": [f"{nan_share:.2f}", f"{zero_share:.2f}", len(agg_set), len(hist),
-        f"{cons.share_diff_gt_1pct.mean():.1f}", f"{fl2024.get('E', 0):.1f}",
-        "трактовать как отсутствие культуры"]})
-tab23.to_csv(os.path.join(TABLES, "tab23_quality_audit.csv"), index=False)
-tab23
-"""))
-cells.append(code("""
-sub = df[(df.element == "yield_kg_ha") & (df.area.isin(cand_areas))]
+        "Средняя доля наблюдений кандидатов с расхождением (1)–(2) > 1 %, %",
+        "Доля флага E в 2024 г. (весь срез), %", "Нули урожайности при нулевой площади"],
+    "Значение": [f"{fm(nan_share, 2)}", f"{fm(zero_share, 2)}", len(agg_set), len(hist),
+        f"{fm(share_diff, 1)}", f"{fm(fl2024.get('E', 0), 1)}",
+        "считаются пропуском (таблица 2.4)"]})
+save_tab(tab23, "tab23_quality_audit")
+
+# %%
+sub = df[(df.element == "yield_raw") & (df.area.isin(FINAL["areas"]))]
 mat = sub.assign(flag=sub.flag.astype(object).fillna("-")).pivot_table(index="year", columns="flag",
         values="value", aggfunc="size", observed=True).fillna(0)
 mat = mat.div(mat.sum(axis=1), axis=0)*100
 fig, ax = plt.subplots(figsize=(9, 4.2))
 sns.heatmap(mat[[c for c in ("A", "E", "I", "X", "-") if c in mat]], cmap="Greys",
             linewidths=0.3, cbar_kws={"label": "доля наблюдений, %"}, ax=ax)
-ax.set_title("Распределение флагов качества по годам (ряды-кандидаты)")
-ax.set_xlabel("Год"); ax.set_ylabel(""); ax.tick_params(axis="x", labelrotation=90, labelsize=7)
+ax.set_title("Распределение флагов качества по годам (ряды списка кандидатов)")
+ax.set_xlabel("Флаг качества"); ax.set_ylabel("Год"); ax.tick_params(axis="y", labelrotation=0, labelsize=7)
 fig_save(fig, "fig21_flag_heatmap")
-"""))
-cells.append(md("""
-Рисунок 2.1 – Доля флагов качества наблюдений по годам для стран-кандидатов
 
-Рост доли оценочных значений (E) в последние годы, особенно 2024 г., учитывается в проверке устойчивости (раздел J).
-"""))
+# %% [markdown]
+# Рисунок 2.1 – Доля флагов качества наблюдений по годам для списка кандидатов (по столбцам: A, E, I, X)
 
-# ---------------- D ----------------
-cells.append(md("""
-## Раздел D. Очистка и подготовка (Глава 2.3, задача 4)
+# %%
+if "E" in mat.columns and 2024 in mat.index:
+    e_prev = mat.loc[1992:2019, "E"].mean()
+    say(f"Доля оценочных значений (E) для рядов-кандидатов: в среднем {fm(e_prev, 1)} % за 1992–2019 гг. и "
+        f"{fm(mat.loc[2024, 'E'], 1)} % в 2024 г. Влияние оценочного 2024 г. проверяется в разделе J.")
 
-Правила — таблица 2.4, применение каждого логируется. Выбросы не удаляются (рекомендация NIST [15]): они лишь помечаются в разделе H. Ряды с пропусками внутри окна не интерполируются, а отбрасываются (реализовано в `full_row_metrics` через dropna).
-"""))
-cells.append(code("""
+# %% [markdown]
+# ## Раздел D. Очистка и подготовка (Глава 2.3, задача 4)
+#
+# Правила очистки приведены в таблице 2.4, применение каждого правила логируется. Выбросы на этом этапе не удаляются (рекомендация NIST [15]): они только помечаются в разделе H. Ряды с пропусками внутри окна не интерполируются, а отбрасываются (в `full_row_metrics` — через `dropna`, в разделе F — критерием «без пропусков»). Нулевая урожайность считается недостоверной записью и трактуется как пропуск: либо культура не выращивалась (площадь нулевая или отсутствует), либо при положительной площади указано нулевое производство. Строки с нулевой урожайностью удаляются, две причины подсчитываются отдельно; страны с такими записями выводятся ниже.
+#
+# Таблица 2.4 – Журнал применения правил очистки
+
+# %%
+key = ["area", "item", "year"]
 log = []; work = df.copy()
 before = len(work); work = work[~work["area"].isin(agg_set)]
-log.append(("Удаление агрегатов (Area Code >= 5000)", before-len(work)))
-before = len(work); work = work[work["value"].notna()]
-log.append(("Удаление строк с Value = NaN", before-len(work)))
+log.append(("Удаление агрегатов (Area Code ≥ 5000)", before-len(work), ""))
 before = len(work); work = work[work["flag"].astype(object).fillna("") != "M"]
-log.append(("Удаление строк с Flag = M", before-len(work)))
-before = len(work)
-mask_zero = (work["element"] == "yield_kg_ha") & (work["value"] == 0)
-work.loc[mask_zero, "value"] = np.nan
-work = work[work["value"].notna()]
-log.append(("Урожайность = 0 при площади = 0 -> NaN (не выращивалась)", before-len(work)))
-log.append(("Перевод кг/га -> т/га по формуле (2) в pivot_series", 0))
-journal = pd.DataFrame(log, columns=["Правило", "Снято строк"])
-journal.to_csv(os.path.join(TABLES, "tab24_cleaning_log.csv"), index=False)
-journal
-"""))
-cells.append(md("Таблица 2.4 – Журнал применения правил очистки"))
-cells.append(code("""
-df = work
-print(f"Строк после очистки: {len(df):,}")
+log.append(("Удаление строк с флагом M (пропуск)", before-len(work), ""))
+before = len(work); work = work[work["value"].notna()]
+log.append(("Удаление строк с Value = NaN", before-len(work), "остаток после правила M"))
+
+w_obj = work.assign(area=work["area"].astype(object), item=work["item"].astype(object))
+ar = w_obj[w_obj["element"] == "area_ha"][key+["value"]].rename(columns={"value": "area_val"})
+yz = w_obj[(w_obj["element"] == "yield_raw") & (w_obj["value"] == 0)][key].merge(ar, on=key, how="left")
+zero_area = yz["area_val"].fillna(0) == 0
+n_zero_area = int(zero_area.sum()); n_zero_pos = int((~zero_area).sum())
+areas_pos = sorted(set(yz.loc[~zero_area, "area"]))
+before = len(work); work = work[~((work["element"] == "yield_raw") & (work["value"] == 0)).values]
+assert before-len(work) == len(yz)
+log.append(("Урожайность = 0 при нулевой или пропущенной площади (культура не выращивалась)", n_zero_area, ""))
+log.append(("Урожайность = 0 при положительной площади (недостоверная запись, считается пропуском)", n_zero_pos,
+            "страны: " + (", ".join(areas_pos) or "нет") + "; в пуле: " + (", ".join(a for a in areas_pos if a in POOL_AREAS) or "нет")))
+log.append((f"Перевод урожайности в т/га по формуле (2), делитель {fk(CFG['yield_divisor'])}", 0, "выполняется в pivot_series"))
+journal = pd.DataFrame(log, columns=["Правило", "Снято строк", "Примечание"])
+save_tab(journal, "tab24_cleaning_log")
+
+# %%
+df = work.reset_index(drop=True)
+print(f"Строк после очистки: {fk(len(df))}")
 df.to_parquet(os.path.join(INTERIM, "cereals_clean.parquet"))
-"""))
 
-# ---------------- E ----------------
-cells.append(md("""
-## Раздел E. Разведочные тесты (Глава 2.4)
+# %% [markdown]
+# ## Раздел E. Разведочные тесты (Глава 2.4; полная таблица — в приложении)
+#
+# Цель — недорого сравнить много вариантов и выбрать показатели для основного анализа. Порядок: (1) пилот на одном ряду — проверка кода; (2) масштабирование на пул из 14 стран × 3 культур функцией `full_row_metrics` (`n`, среднее, `a1`, `R²`, `V` по исходному ряду, `s` и MAD отклонений `d_t`, число аномалий по (16)–(18), F-критерий (15)); (3) расчёт в двух окнах. Корректно сопоставить окна 1961–2024 и 1992–2024 можно лишь на рядах с полной историей: ряды России, Казахстана, Украины и Беларуси начинаются в 1992 г., и для них оба окна совпадают. Поэтому сравнение окон выполняется только на рядах с полной историей (таблица 2.6).
 
-Пилот (полный цикл на Россия/пшеница) проверяет код; далее метрики считаются функцией `full_row_metrics` в цикле по пулу 14 стран × 3 культуры. Сравниваются окна 1961–2024 и 1992–2024; выбирается одно — 1992–2024 (n = 33), согласованное с Главой 1. Сводная таблица — в Приложение, обзор — рисунок 2.2.
-"""))
-cells.append(code("""
-AREAS_POOL = ["Russian Federation", "Kazakhstan", "Ukraine", "Belarus", "Poland", "Germany",
-              "France", "United States of America", "Canada", "India", "China", "Argentina",
-              "Australia", "Türkiye"]
-ITEMS_POOL = list(FINAL["items"])
-wide_pool = {}
-for a in AREAS_POOL:
-    for it in ITEMS_POOL:
-        w = pivot_series(df, a, it)
-        if len(w):
-            w = w.reset_index(); w["area"] = a; w["item"] = it
-            wide_pool[(a, it)] = w
-res_w, res_r = [], []
-for (a, it), w in wide_pool.items():
-    m1 = full_row_metrics(w, *CFG["window_full"]); m2 = full_row_metrics(w, *CFG["window_recent"])
-    if m1: m1.pop("years"); res_w.append({**m1, "area": a, "item": it, "window": "1961-2024"})
-    if m2: m2.pop("years"); res_r.append({**m2, "area": a, "item": it, "window": "1992-2024"})
-scout = pd.concat([pd.DataFrame(res_w), pd.DataFrame(res_r)], ignore_index=True)
-scout.to_csv(os.path.join(TABLES, "scouting_full.csv"), index=False)
-scout.groupby("window")[["R2", "V_raw", "s_det", "n_anom"]].mean().round(3)
-"""))
-cells.append(code("""
-w_main = wide_pool[FINAL["main_row"]]
-m_main = full_row_metrics(w_main, *CFG["window_final"])
-print({k: (round(v, 3) if isinstance(v, float) else v) for k, v in m_main.items() if k != "years"})
-"""))
-cells.append(code("""
-rr = pd.DataFrame(res_r)
-fig, ax = plt.subplots(figsize=(7.5, 5))
-for i, it in enumerate(ITEMS_POOL):
-    g = rr[rr.item == it]
-    ax.scatter(g.R2, g.V_raw, marker=MARKERS[i], facecolor="none", edgecolor=PALETTE[i], s=70,
-               label=CROP_RU[it])
-ax.axvline(0.5, ls="--", lw=0.8, color="gray")
+# %%
+sub_pool = df[df["area"].isin(POOL_AREAS) & df["item"].isin(POOL_ITEMS)]
+pool_series = {}; res_w, res_r = [], []
+for a in POOL_AREAS:
+    for it in POOL_ITEMS:
+        if not ((sub_pool["area"] == a) & (sub_pool["item"] == it)).any():
+            continue
+        w = pivot_series(sub_pool, a, it).reset_index()
+        pool_series[(a, it)] = w
+        for lst, win in ((res_w, CFG["window_full"]), (res_r, CFG["window_recent"])):
+            m = full_row_metrics(w, *win)
+            if m:
+                lst.append({"area": a, "item": it, **m})
+scout_w = pd.DataFrame(res_w); scout_r = pd.DataFrame(res_r)
+assert CFG["window_recent"] == CFG["window_final"]
+scout_full = pd.concat([scout_w.assign(window="1961–2024"), scout_r.assign(window="1992–2024")],
+                       ignore_index=True).drop(columns="years")
+scout_full.insert(0, "страна", scout_full["area"].map(ru))
+scout_full.insert(1, "культура", scout_full["item"].map(ru_crop))
+save_tab(scout_full, "scouting_full")
+print(f"Пул: {len(POOL_AREAS)} стран × {len(POOL_ITEMS)} культуры; рядов с метриками: "
+      f"{len(scout_w)} (1961–2024) и {len(scout_r)} (1992–2024)")
+
+# %%
+# Пилот: полный цикл на главном ряду
+pilot = full_row_metrics(pool_series[FINAL["main_row"]], *CFG["window_final"])
+print(ru(FINAL["main_row"][0]), "/", ru_crop(FINAL["main_row"][1]))
+print({k: (round(v, 4) if isinstance(v, float) else v) for k, v in pilot.items() if k != "years"})
+
+# %% [markdown]
+# Таблица 2.6 – Влияние окна на показатели рядов с полной историей 1961–2024 гг.
+
+# %%
+n_full = CFG["window_full"][1]-CFG["window_full"][0]+1
+mrg = scout_w.merge(scout_r, on=["area", "item"], suffixes=("_full", "_rec"))
+hist_rows = mrg[mrg["n_full"] == n_full]
+tab26 = pd.DataFrame({
+    "Показатель": ["Число рядов", "Средний R²", "Средний V по исходному ряду, %",
+                   "Среднее число согласованных аномалий на ряд", "Средний годовой прирост a1, кг/га"],
+    "Окно 1961–2024": [len(hist_rows), hist_rows["R2_full"].mean(), hist_rows["V_raw_full"].mean(),
+                       hist_rows["n_anom_full"].mean(), hist_rows["a1_full"].mean()*1000],
+    "Окно 1992–2024": [len(hist_rows), hist_rows["R2_rec"].mean(), hist_rows["V_raw_rec"].mean(),
+                       hist_rows["n_anom_rec"].mean(), hist_rows["a1_rec"].mean()*1000]}).round(3).astype(object)
+tab26.iloc[0, 1] = int(len(hist_rows)); tab26.iloc[0, 2] = int(len(hist_rows))
+save_tab(tab26, "tab26_window_compare")
+
+# %%
+if len(hist_rows):
+    say(f"Сравнение выполнено на {len(hist_rows)} рядах с полной историей; остальные {len(mrg)-len(hist_rows)} "
+        f"рядов пула начинаются позже 1961 г., и для них окна совпадают. На рядах с полной историей средний R² "
+        f"линейного тренда равен {fm(hist_rows['R2_full'].mean(), 2)} в окне 1961–2024 и "
+        f"{fm(hist_rows['R2_rec'].mean(), 2)} в окне 1992–2024, средний V по исходному ряду — "
+        f"{fm(hist_rows['V_raw_full'].mean(), 1)} % и {fm(hist_rows['V_raw_rec'].mean(), 1)} % соответственно. "
+        f"В качестве итогового выбрано окно 1992–2024 гг. (n = 33): оно общее для всех стран пула, что "
+        f"позволяет сравнивать страны на одном периоде; чувствительность к началу окна проверяется в "
+        f"разделах H и J.")
+else:
+    say("В пуле нет рядов с полной историей 1961–2024 гг., сравнение окон невозможно.")
+
+# %%
+fig, ax = plt.subplots(figsize=(8.6, 5.4))
+for k, it in enumerate(POOL_ITEMS):
+    s = scout_r[scout_r["item"] == it]
+    ax.scatter(s["R2"], s["V_raw"], s=55, marker=MARKERS[k],
+               facecolors="none" if k < 2 else "0.7", edgecolors="black" if k < 2 else "0.3",
+               label=ru_crop(it))
+    for _, r in s.iterrows():
+        ax.annotate(AREA_CODE2.get(r["area"], r["area"][:2]), (r["R2"], r["V_raw"]),
+                    textcoords="offset points", xytext=(4, 3), fontsize=6.5)
+ax.axvline(0.5, color="0.5", ls="--", lw=0.8)
 ax.set_xlabel("Качество линейного тренда, R²"); ax.set_ylabel("Коэффициент вариации V, %")
 ax.set_title("Разведка пула рядов: вариация против качества тренда (1992–2024)")
-ax.legend(title="Культура", loc="upper right")
+ax.legend(title="Культура", loc="upper left", bbox_to_anchor=(1.01, 1))
 fig_save(fig, "fig22_scout_scatter")
-"""))
-cells.append(md("""
-Рисунок 2.2 – Обзорное поле разведочных тестов: коэффициент вариации против R² тренда
 
-Справа внизу — ряды с сильным трендом и низкой вариацией (Франция, Германия); слева вверху — высокая вариация без тренда (Казахстан, Австралия). Полная таблица разведки — в Приложении (`scouting_full.csv`).
-"""))
+# %% [markdown]
+# Рисунок 2.2 – Вариация и качество тренда рядов пула (точки подписаны кодами стран: RU – Россия, KZ – Казахстан, UA – Украина, BY – Беларусь, PL – Польша, DE – Германия, FR – Франция, US – США, CA – Канада, IN – Индия, CN – Китай, AR – Аргентина, AU – Австралия, TR – Турция)
 
-# ---------------- F ----------------
-cells.append(md("""
-## Раздел F. Выбор итогового набора (Глава 2.4)
+# %%
+hi = scout_r.sort_values("V_raw", ascending=False).head(3)
+lo_r2 = scout_r.sort_values("R2").head(3)
+say("По рисунку 2.2 наибольшая вариация исходного ряда наблюдается у рядов: "
+    + "; ".join(f"{ru(r['area'])} ({ru_crop(r['item'])}, V = {fm(r['V_raw'], 1)} %)" for _, r in hi.iterrows())
+    + ". Наименее выраженный линейный тренд — у рядов: "
+    + "; ".join(f"{ru(r['area'])} ({ru_crop(r['item'])}, R² = {fm(r['R2'], 3)})" for _, r in lo_r2.iterrows()) + ".")
 
-Критерии (таблица 2.5): нет пропусков в окне; доля флага A ≥ 90 %; контраст рядов по вариации и качеству тренда; заметные аномальные годы; сопоставимость (одинаковые культуры у разных стран). Итог — 5 стран × 3 культуры; главный ряд — Россия/пшеница. Выбор зафиксирован в `FINAL` (раздел A).
-"""))
-cells.append(code("""
-crit = pd.DataFrame(res_r)
-crit["pass_no_gaps"] = crit.n == (CFG["window_final"][1]-CFG["window_final"][0]+1)
-crit["pass_flagA"] = crit.shareA >= CFG["flag_A_share_min"]
-sel_rows = []
-for a in FINAL["areas"]:
-    for it in FINAL["items"]:
-        r = crit[(crit.area == a) & (crit.item == it)].iloc[0]
-        sel_rows.append({"area": a, "item": CROP_RU[it], "n": int(r.n),
-                         "без пропусков": bool(r.pass_no_gaps), "доля A": round(r.shareA, 3),
-                         "R2": round(r.R2, 3), "V_raw, %": round(r.V_raw, 1),
-                         "согл. аномалий": int(r.n_anom)})
-tab25 = pd.DataFrame(sel_rows)
-tab25.to_csv(os.path.join(TABLES, "tab25_selection.csv"), index=False)
-tab25
-"""))
-cells.append(md("""
-Таблица 2.5 – Применение критериев отбора к итоговым рядам
+# %% [markdown]
+# ## Раздел F. Выбор итогового набора (Глава 2.4)
+#
+# Критерии отбора (применяются к каждому ряду пула в итоговом окне 1992–2024):
+#
+# 1. ряд без пропусков в окне (n = 33);
+# 2. доля официальных значений (флаг A) не ниже 90 %;
+# 3. контраст между рядами (различие по V и качеству тренда);
+# 4. наличие годов, отмеченных признаками аномалий;
+# 5. сопоставимость: одинаковые культуры у всех стран.
+#
+# Критерии 1–2 — жёсткие фильтры, они проверяются кодом для каждого кандидата; критерии 3–5 используются при составлении списка кандидатов `FINAL` (пять стран с разным характером рядов и три общие для всех культуры). Ряд, не прошедший критерии 1–2, в анализ не входит. Итог фиксируется в списке `SELECTED`, от которого зависят все дальнейшие разделы.
+#
+# Таблица 2.5 – Применение критериев отбора к списку кандидатов
 
-Набор контрастен: Казахстан (высокий V ≈ 24 %, слабый тренд), Франция (тренд отсутствует, R² ≈ 0 при минимальной вариации V ≈ 8 %), США (устойчивые значимые тренды всех трёх культур, умеренная вариация V ≈ 10–14 %), Китай (быстрый рост, почти детерминированный тренд пшеницы R² ≈ 0,97), Россия (главный ряд: значимый тренд при заметной вариации V ≈ 26 %). Рис (код 27 — «Rice (Paddy)») в набор не включён: у части стран он отсутствует или имеет пропуски; зерновые представлены пшеницей, ячменём и кукурузой.
-"""))
+# %%
+n_win = CFG["window_final"][1]-CFG["window_final"][0]+1
+crit = scout_r.copy()
+crit["pass_no_gaps"] = crit["n"] == n_win
+crit["pass_flagA"] = crit["shareA"] >= CFG["flag_A_share_min"]
+crit["pass_12"] = crit["pass_no_gaps"] & crit["pass_flagA"]
+ci = crit.set_index(["area", "item"])
+cand = [(a, it) for a in FINAL["areas"] for it in FINAL["items"]]
+SELECTED = [k for k in cand if k in ci.index and bool(ci.loc[k, "pass_12"])]
+EXCLUDED = [k for k in cand if k not in SELECTED]
+assert FINAL["main_row"] in SELECTED, "главный ряд не прошёл критерии отбора"
 
-# ---------------- G ----------------
-cells.append(md("## Раздел G. Основной анализ (Главы 3.1–3.3)"))
-cells.append(code("""
+yn = lambda b: "да" if b else "нет"
+rows25 = []
+for k in cand:
+    if k in ci.index:
+        r = ci.loc[k]
+        rows25.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "n": int(r["n"]),
+                       "Без пропусков": yn(r["pass_no_gaps"]), "Доля флага A": round(r["shareA"], 3),
+                       "Критерии 1–2": yn(r["pass_12"]), "R²": round(r["R2"], 3), "V, %": round(r["V_raw"], 1),
+                       "Согласованных аномалий": int(r["n_anom"]), "В анализе": yn(k in SELECTED)})
+    else:
+        rows25.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "n": 0, "Без пропусков": "нет",
+                       "Доля флага A": np.nan, "Критерии 1–2": "нет", "R²": np.nan, "V, %": np.nan,
+                       "Согласованных аномалий": np.nan, "В анализе": "нет"})
+tab25 = pd.DataFrame(rows25)
+save_tab(tab25, "tab25_selection")
+
+# %%
+sel_df = ci.loc[SELECTED]
+imax, imin = sel_df["V_raw"].idxmax(), sel_df["V_raw"].idxmin()
+rmax, rmin = sel_df["R2"].idxmax(), sel_df["R2"].idxmin()
+fail_pool = crit[~crit["pass_12"]]
+txt = (f"**Результат отбора.** Из {len(cand)} рядов списка кандидатов критерии 1–2 проходят {len(SELECTED)}. "
+       f"Итоговый набор контрастен: коэффициент вариации V — от {fm(sel_df.loc[imin, 'V_raw'], 1)} % "
+       f"({ru(imin[0])}, {ru_crop(imin[1])}) до {fm(sel_df.loc[imax, 'V_raw'], 1)} % ({ru(imax[0])}, {ru_crop(imax[1])}); "
+       f"R² линейного тренда — от {fm(sel_df.loc[rmin, 'R2'], 3)} ({ru(rmin[0])}, {ru_crop(rmin[1])}) "
+       f"до {fm(sel_df.loc[rmax, 'R2'], 3)} ({ru(rmax[0])}, {ru_crop(rmax[1])}). ")
+if EXCLUDED:
+    parts = []
+    for k in EXCLUDED:
+        if k in ci.index:
+            r = ci.loc[k]
+            why = []
+            if not r["pass_no_gaps"]:
+                why.append(f"пропуски в окне (n = {int(r['n'])})")
+            if not r["pass_flagA"]:
+                why.append(f"доля флага A {fm(r['shareA'], 3)} < {fm(CFG['flag_A_share_min'], 2)}")
+            parts.append(f"{ru(k[0])} / {ru_crop(k[1])} ({'; '.join(why)})")
+        else:
+            parts.append(f"{ru(k[0])} / {ru_crop(k[1])} (ряд отсутствует)")
+    txt += "Исключены из анализа: " + "; ".join(parts) + ". "
+else:
+    txt += "Исключённых рядов нет. "
+outside = sorted({f"{ru(a)} / {ru_crop(i)}" for a, i in zip(fail_pool["area"], fail_pool["item"]) if (a, i) not in cand})
+txt += (f"Во всём пуле (рядов с данными в окне: {len(crit)}) критерии 1–2 проходят {int(crit['pass_12'].sum())}; "
+        f"не проходят {len(fail_pool)}" + (f", из них вне списка кандидатов: {', '.join(outside)}" if outside else "") + ". ")
+txt += (f"Рис (код 27 по справочнику: «{found.get(27, 'не найден')}») исключён из анализа по ограничению масштаба "
+        f"(не более трёх культур); добавить его можно через `FINAL['items']`, если данные присутствуют в срезе.")
+say(txt)
+print("SELECTED:", [(ru(a), ru_crop(i)) for a, i in SELECTED])
+
+# %% [markdown]
+# ## Раздел G. Основной анализ (Глава 3.1–3.3)
+#
+# Анализ выполняется для рядов из `SELECTED` в итоговом окне 1992–2024 гг. Для каждого ряда заранее вычисляются тренд (11)–(13) и относительные отклонения от него (14), которые используются в разделах G–J.
+
+# %%
+w0, w1 = CFG["window_final"]
 series = {}
-for a in FINAL["areas"]:
-    for it in FINAL["items"]:
-        w = wide_pool[(a, it)]
-        series[(a, it)] = w[(w.year >= CFG["window_final"][0]) &
-                            (w.year <= CFG["window_final"][1])].sort_values("year")
-"""))
-cells.append(md("""
-### 3.1 Динамика (формулы (4)–(7))
+for k in SELECTED:
+    w = pool_series[k]
+    series[k] = w[(w["year"] >= w0) & (w["year"] <= w1)].dropna(subset=["yield_t_ha"]).reset_index(drop=True)
+main_g = series[FINAL["main_row"]]
+det_store = {k: detrended_pct(g["year"].values, g["yield_t_ha"].values) for k, g in series.items()}
+print(len(series), "рядов в анализе; длины рядов:", sorted({len(v) for v in series.values()}))
+print("Главный ряд:", ru(FINAL["main_row"][0]), "/", ru_crop(FINAL["main_row"][1]), "|", int(main_g.year.min()), "–", int(main_g.year.max()))
 
-Цепные (4) и базисные (5) абсолютные приросты, цепные (6) и базисные (7) темпы, средний абсолютный прирост Δ̄ и средний темп T̄. Детальная таблица — главный ряд; сводная — остальные. Графики — рисунки 3.1–3.3.
-"""))
-cells.append(code("""
-ma, mi = FINAL["main_row"]
-g_main = series[FINAL["main_row"]]
-dyn, dd = dynamics(g_main["yield_t_ha"].values)
-tbl_dyn = pd.DataFrame({"Год": g_main["year"].values[1:],
-    "Урожайность, т/га": g_main["yield_t_ha"].values[1:].round(2),
-    "Цепной прирост (4), т/га": dd["dy_chain"].round(2),
-    "Базисный прирост (5), т/га": dd["dy_base"].round(2),
-    "Цепной темп (6), %": dd["tr_chain"].round(1),
-    "Базисный темп (7), %": dd["tr_base"].round(1)})
-tbl_dyn.to_csv(os.path.join(TABLES, "tab31_dynamics_main.csv"), index=False)
-print(f"{ma} / {mi}: Δ̄ = {dyn['delta_avg']:.3f} т/га/год, T̄ = {dyn['T_avg']:.2f} %/год, "
-      f"базисный прирост = {dyn['d_base_last']:.2f} т/га")
-tbl_dyn.head(8)
-"""))
-cells.append(md("Таблица 3.1 – Динамика урожайности главного ряда (Россия, пшеница); фрагмент, полная — в Приложении"))
-cells.append(code("""
-sw = []
-for (a, it), g in series.items():
-    d_, _ = dynamics(g["yield_t_ha"].values)
-    sw.append({"area": a, "item": CROP_RU[it], "среднее, т/га": round(d_["mean"], 2),
-               "Δ̄, т/га/год": round(d_["delta_avg"], 3), "T̄, %/год": round(d_["T_avg"], 2)})
-tab32 = pd.DataFrame(sw)
-tab32.to_csv(os.path.join(TABLES, "tab32_dynamics_summary.csv"), index=False)
-tab32.head(6)
-"""))
-cells.append(md("Таблица 3.2 – Сводные показатели динамики итоговых рядов"))
-for ii, it in enumerate(["Wheat", "Barley", "Maize (corn)"], start=1):
-    cells.append(code("""
-fig, ax = plt.subplots(figsize=(8, 4.4))
-for j, a in enumerate(FINAL["areas"]):
-    g = series[(a, "%s")]
-    ax.plot(g.year, g.yield_t_ha, color=PALETTE[j], marker=MARKERS[j], ms=3.5, lw=1.2, label=a)
-ax.set_title("Урожайность (%s), 1992-2024")
-ax.set_xlabel("Год"); ax.set_ylabel("Урожайность, т/га"); ax.legend(fontsize=8)
-fig_save(fig, "fig3%s_dyn")
-""" % (it, CROP_RU[it], ii)))
-    cells.append(md("Рисунок 3.%d – Динамика урожайности (%s) по странам итогового набора" % (ii, CROP_RU[it])))
+# %% [markdown]
+# ### 3.1. Динамика урожайности (формулы (4)–(7))
+#
+# Цепные и базисные абсолютные приросты вычисляются по (4), темпы роста по (5), темпы прироста по (6), средние показатели ряда по (7) [1]. Таблица 3.1 приводит фрагмент (первые годы) для главного ряда, полная таблица сохранена в `outputs/tables`; таблица 3.2 содержит средние показатели всех рядов. Базисные показатели зависят от первого года ряда: если он нетипичен по погодным условиям, прирост относительно него следует интерпретировать осторожно [1].
+#
+# Таблица 3.1 – Показатели динамики урожайности: Россия, пшеница (фрагмент)
 
-cells.append(md("""
-### 3.2 Вариация (формулы (8)–(10))
+# %%
+yrs = main_g["year"].values; y = main_g["yield_t_ha"].values
+res31, det31 = dynamics(y)
+tab31 = pd.DataFrame({
+    "Год": yrs[1:], "Урожайность, т/га": y[1:].round(3),
+    "Δ цепной (4), т/га": det31["dy_chain"].round(3), "Δ базисный (4), т/га": det31["dy_base"].round(3),
+    "T роста цепной (5), %": det31["tr_chain"].round(1), "T роста базисный (5), %": det31["tr_base"].round(1),
+    "T прироста цепной (6), %": det31["tp_chain"].round(1), "T прироста базисный (6), %": det31["tp_base"].round(1)})
+save_tab(tab31, "tab31_dynamics_main")
+tab31.head(8)
 
-s, V, R, MAD, IQR. Методический момент: V по исходному ряду завышен трендом и смешивает систематический рост со случайными колебаниями [3]; нестабильность корректнее измерять разбросом отклонений d_t (σ d_t). Диаграммы размаха — рисунок 3.4.
-"""))
-cells.append(code("""
-vr = []
-for (a, it), g in series.items():
-    y = g["yield_t_ha"].values; v0 = variation(y)
-    _, d = detrended_pct(g.year.values, y); vd = variation(d)
-    vr.append({"area": a, "item": CROP_RU[it], "среднее": round(v0["mean"], 2),
-               "s, т/га": round(v0["s"], 2), "V по ряду, %": round(v0["V"], 1),
-               "R, т/га": round(v0["R"], 2), "σ d_t, %": round(vd["s"], 1),
-               "MAD d_t, %": round(vd["MAD"], 1), "IQR d_t, %": round(vd["IQR"], 1)})
-tab33 = pd.DataFrame(vr)
-tab33.to_csv(os.path.join(TABLES, "tab33_variation.csv"), index=False)
-tab33
-"""))
-cells.append(md("Таблица 3.3 – Показатели вариации итоговых рядов"))
-cells.append(code("""
-fig, axes = plt.subplots(1, 3, figsize=(11, 4))
-for ax, it in zip(axes, FINAL["items"]):
-    data = [series[(a, it)]["yield_t_ha"].values for a in FINAL["areas"]]
-    ax.boxplot(data, patch_artist=False, medianprops=dict(color="red"),
-               labels=[a.replace(" ", "\\n")[:13] for a in FINAL["areas"]])
-    ax.set_title(CROP_RU[it]); ax.set_ylabel("т/га"); ax.tick_params(labelsize=7)
-fig.suptitle("Вариация урожайности по странам, 1992–2024")
-fig.tight_layout(); fig_save(fig, "fig34_boxplots")
-"""))
-cells.append(md("Рисунок 3.4 – Диаграммы размаха урожайности по странам для трёх культур"))
+# %% [markdown]
+# Таблица 3.2 – Средние показатели динамики урожайности по рядам, 1992–2024 гг.
 
-cells.append(md("""
-### 3.3 Тренд и колебания (формулы (11)–(15))
+# %%
+rows = []
+for k, g in series.items():
+    r, _ = dynamics(g["yield_t_ha"].values)
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "Средний уровень ȳ, т/га": r["mean"],
+                 "Средний абсолютный прирост Δ̄ (7), т/га в год": r["delta_avg"],
+                 "Средний темп роста T̄ (7), %": r["T_avg"], "Базисный прирост за период, т/га": r["d_base_last"]})
+tab32 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).round(3).reset_index(drop=True)
+save_tab(tab32, "tab32_dynamics_summary")
 
-OLS-тренд (11)–(13) (`statsmodels.OLS` только как инструмент подгонки), относительные отклонения d_t (14), F-критерий равенства дисперсий по половинам периода (15; для n = 33 — первые 16 лет против последних 17, правило зафиксировано в `CFG`). Средний годовой прирост пшеницы сопоставляется с оценкой ~33 кг/га/год для мировой пшеницы [4] — как сравнение порядка величин, не подтверждение. Оговорка [5] о нормальности распределения повторностей для коротких рядов сохраняется. Демонстрация формулы (3) — в конце раздела.
-"""))
-cells.append(code("""
-tr = []
-for (a, it), g in series.items():
-    fit, d = detrended_pct(g.year.values, g.yield_t_ha.values); ft = f_test_halves(d)
-    tr.append({"area": a, "item": CROP_RU[it], "a0": round(fit["a0"], 2),
-               "a1, т/га/год": round(fit["a1"], 3), "a1, кг/га/год": round(fit["a1"]*1000, 1),
-               "R2": round(fit["R2"], 3), "p тренда": fit["p"], "F (15)": round(ft["F"], 2),
-               "pF": round(ft["p"], 3)})
-tab34 = pd.DataFrame(tr)
-tab34.to_csv(os.path.join(TABLES, "tab34_trend.csv"), index=False)
-tab34
-"""))
-cells.append(md("""
-Таблица 3.4 – Параметры линейного тренда и F-критерий однородности колебаний
+# %%
+def plot_dynamics(item, fname):
+    fig, ax = plt.subplots(figsize=(8.6, 4.4))
+    for j, a in enumerate(FINAL["areas"]):
+        if (a, item) in series:
+            g = series[(a, item)]
+            ax.plot(g["year"], g["yield_t_ha"], color=PALETTE[j], ls=LINESTYLES[j], marker=MARKERS[j],
+                    ms=3, lw=1.3, label=ru(a))
+    ax.set_xlabel("Год"); ax.set_ylabel("Урожайность, т/га")
+    ax.set_title(f"Урожайность: {ru_crop(item)}, {w0}–{w1} гг."); ax.legend(ncol=3, fontsize=8)
+    fig_save(fig, fname)
 
-Для российской пшеницы a1 ≈ 53 кг/га/год — тот же порядок величины, что мировая оценка 33 кг/га/год [4]. У Франции тренд практически отсутствует (R² ≈ 0), у Китая близок к детерминированному (R² ≈ 0,97). F-критерий отвергает однородность дисперсий по половинам периода для кукурузы России (pF < 0,001) и Казахстана: там колебания усилились в последние годы.
-"""))
-cells.append(code("""
-g = series[FINAL["main_row"]]
-fit, d = detrended_pct(g.year.values, g.yield_t_ha.values)
-fig, axes = plt.subplots(2, 1, figsize=(8, 6), sharex=True, height_ratios=[2, 1])
-axes[0].plot(g.year, g.yield_t_ha, "ko-", ms=4, lw=1, label="фактическая")
-axes[0].plot(g.year, fit["yhat"], "b--", lw=1.5,
-             label=f"тренд {fit['a0']:.2f} + {fit['a1']:.3f}·t, R²={fit['R2']:.2f}")
-axes[0].set_ylabel("Урожайность, т/га"); axes[0].legend(fontsize=8)
-axes[0].set_title("Россия / пшеница: тренд (11)–(13) и отклонения (14)")
-axes[1].bar(g.year, d, color="0.3", width=0.8)
-axes[1].axhline(0, color="black", lw=0.8); axes[1].set_ylabel("d_t, %"); axes[1].set_xlabel("Год")
-fig.tight_layout(); fig_save(fig, "fig35_trend_main")
-"""))
-cells.append(md("Рисунок 3.5 – Линейный тренд урожайности и относительные отклонения: Россия, пшеница"))
-cells.append(code("""
-yr = 2022
-prod_sum, area_sum, simple = 0.0, 0.0, []
-for a in FINAL["areas"]:
-    row = series[(a, "Wheat")]; row = row[row.year == yr]
-    if len(row) and not np.isnan(row.yield_t_ha.iloc[0]):
-        prod_sum += row.production_t.iloc[0]; area_sum += row.area_ha.iloc[0]
-        simple.append(row.yield_t_ha.iloc[0])
-weighted = prod_sum/area_sum       # (3): сумма производства / сумма площадей, т/га
-tab35 = pd.DataFrame({"подход": ["взвешенная по площадям (3)", "простое среднее"],
-                      "урожайность пшеницы 2022, т/га": [round(weighted, 2), round(np.mean(simple), 2)]})
-tab35["расхождение, т/га"] = abs(tab35.iloc[0, 1]-tab35.iloc[1, 1]).round(2)
-tab35.to_csv(os.path.join(TABLES, "tab35_weighted_vs_simple.csv"), index=False)
-tab35
-"""))
-cells.append(md("""
-Таблица 3.5 – Взвешенная по площадям урожайность группы стран против простого среднего (пшеница, 2022 г.)
+plot_dynamics("Wheat", "fig31_dyn")
 
-Простое среднее игнорирует кратную разницу уборочных площадей (посевы Китая на порядок больше французских), поэтому групповые межстрановые оценки необходимо считать по формуле (3).
-"""))
+# %% [markdown]
+# Рисунок 3.1 – Урожайность пшеницы по странам, 1992–2024 гг.
 
-# ---------------- H ----------------
-cells.append(md("""
-## Раздел H. Аномальные годы (Глава 3.4)
+# %%
+plot_dynamics("Barley", "fig32_dyn")
 
-Три признака для d_t: обычная Z-оценка (16, |Z| > 3), модифицированная Z-оценка (17, порог 3,5) [23], выход за внутренние границы IQR k = 1,5 (18) [24]. Год «согласованно аномальный», если отметили ≥ 2 признака; одиночные срабатывания помечаются отдельно. Причины не придумываются: объяснение даётся только при наличии источника, иначе — «причина требует проверки» (рекомендация NIST [15]).
-"""))
-cells.append(code("""
-anom_rows = []; det_store = {}
-for (a, it), g in series.items():
-    fit, d = detrended_pct(g.year.values, g.yield_t_ha.values)
-    an = anomaly_flags(d)
-    det_store[(a, it)] = (g.year.values, d, fit, an)
-    for k, y in enumerate(g.year.values):
-        tags = [t for t, h in (("Z", an["hit_z"][k]), ("M", an["hit_m"][k]), ("IQR", an["hit_iqr"][k])) if h]
-        if tags:
-            anom_rows.append({"area": a, "item": CROP_RU[it], "year": int(y), "d_t, %": round(d[k], 1),
-                              "Z": round(an["Z"][k], 2), "M": round(an["M"][k], 2),
-                              "признаки": "+".join(tags),
-                              "класс": "согласованная" if len(tags) >= 2 else "одиночная"})
-anom = pd.DataFrame(anom_rows).sort_values(["area", "item", "year"]).reset_index(drop=True)
-anom.to_csv(os.path.join(TABLES, "tab36_anomalies.csv"), index=False)
-print(f"Согласованных: {(anom['класс'] == 'согласованная').sum()}, одиночных: {(anom['класс'] == 'одиночная').sum()}")
-anom.head(12)
-"""))
-cells.append(md("""
-Таблица 3.6 – Аномальные годы итоговых рядов (фрагмент; полная таблица — в Приложении)
+# %% [markdown]
+# Рисунок 3.2 – Урожайность ячменя по странам, 1992–2024 гг.
 
-Согласованная аномалия главного ряда (Россия, пшеница) — 1992 г. (+39,6 % от тренда, признаки M+IQR): первый год независимой статистики РФ, разрыв хозяйственных связей начала 1990-х; количественного подтверждения в использованных источниках нет, поэтому причина помечается как требующая проверки (рекомендация NIST [15]). Засухи 1998 и 2010 гг. [3] в отклонениях российской пшеницы согласованными аномалиями не оказались: урожайность тех лет была близка к тренду (в таблице 3.1 видно, что падение 1998 г. −0,48 т/га компенсируется последующим ростом). Наиболее «аномальны» кукурузные ряды: Казахстан — пять согласованных аномалий подряд в 1992–1997 гг., США — 2012 г. (засуша, все три признака), Китай — четыре согласованных года 1993–1998 гг. У Франции согласованная аномалия одна — 2016 г. (−23,8 %, признаки Z+IQR). Сравнение числа срабатываний Z и M ниже: робастный признак M срабатывает чаще (19 против 3 на всех рядах), так как обычное s завышается самими выбросами.
-"""))
-cells.append(code("""
-cmp_ = pd.DataFrame([{"area": a, "item": it, "n_Z": int(an["hit_z"].sum()),
-                      "n_M": int(an["hit_m"].sum()), "n_IQR": int(an["hit_iqr"].sum())}
-                     for (a, it), (_, _, _, an) in det_store.items()])
-print(cmp_.sum(numeric_only=True).to_string())
-"""))
-cells.append(code("""
-yrs, d, fit, an = det_store[FINAL["main_row"]]
-lo_in, hi_in, lo_out, hi_out = an["bounds"]
-fig, ax = plt.subplots(figsize=(8, 4))
-ax.bar(yrs, d, color="0.35", width=0.8)
-for lvl, st in ((hi_in, ":"), (lo_in, ":"), (hi_out, "--"), (lo_out, "--")):
-    ax.axhline(lvl, ls=st, color="crimson", lw=1)
-hit = an["consistent"] | an["single"]
-ax.scatter(yrs[hit], d[hit], s=90, facecolor="none", edgecolor="red", zorder=5, lw=1.5)
-for y, dv, h in zip(yrs, d, hit):
-    if h: ax.annotate(str(y), (y, dv), textcoords="offset points", xytext=(0, 8), ha="center", fontsize=8)
-ax.set_title("Отклонения от тренда d_t (14) с границами IQR (18): Россия / пшеница")
+# %%
+plot_dynamics("Maize (corn)", "fig33_dyn")
+if EXCLUDED:
+    say("Примечание: на рисунках 3.1–3.3 не показаны ряды, не прошедшие критерии отбора (раздел F): "
+        + "; ".join(f"{ru(a)} / {ru_crop(i)}" for a, i in EXCLUDED) + ".")
+
+# %% [markdown]
+# Рисунок 3.3 – Урожайность кукурузы по странам, 1992–2024 гг.
+
+# %% [markdown]
+# ### 3.2. Вариация урожайности (формулы (8)–(10))
+#
+# Для каждого ряда вычисляются дисперсионные показатели (8), коэффициент вариации (9) и робастные меры MAD и IQR (10) [14]. Чтобы показать влияние тренда, те же меры считаются для относительных отклонений `d_t` (14): коэффициент вариации исходного ряда смешивает направленный рост и колебания вокруг него, тогда как `σ(d_t)` характеризует только колебания [3; 5].
+#
+# Таблица 3.3 – Показатели вариации урожайности и отклонений от тренда, 1992–2024 гг.
+
+# %%
+rows = []
+for k, g in series.items():
+    v = variation(g["yield_t_ha"].values); vd = variation(det_store[k][1])
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "ȳ, т/га": v["mean"], "s, т/га": v["s"],
+                 "V, %": v["V"], "R, т/га": v["R"], "MAD, т/га": v["MAD"], "IQR, т/га": v["IQR"],
+                 "σ(d_t), %": vd["s"], "MAD(d_t), %": vd["MAD"]})
+tab33 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).round(3).reset_index(drop=True)
+save_tab(tab33, "tab33_variation")
+
+# %%
+gt = int((tab33["V, %"] > tab33["σ(d_t), %"]).sum())
+diff = (tab33["V, %"]-tab33["σ(d_t), %"])
+i_max = diff.idxmax()
+say(f"У {gt} из {len(tab33)} рядов коэффициент вариации исходного ряда V превышает σ(d_t): часть изменчивости "
+    f"объясняется трендом. Наибольшая разница — у ряда «{tab33.loc[i_max, 'Страна']}, {tab33.loc[i_max, 'Культура']}» "
+    f"(V = {fm(tab33.loc[i_max, 'V, %'], 1)} %, σ(d_t) = {fm(tab33.loc[i_max, 'σ(d_t), %'], 1)} %).")
+
+# %%
+fig, axes = plt.subplots(2, 3, figsize=(11, 7))
+for c, it in enumerate(FINAL["items"]):
+    ks = [k for k in SELECTED if k[1] == it]
+    lab = [ru(k[0]) for k in ks]
+    for r, (data, ylab) in enumerate(((lambda k: series[k]["yield_t_ha"].values, "т/га"),
+                                      (lambda k: det_store[k][1], "d_t, %"))):
+        ax = axes[r, c]
+        ax.boxplot([data(k) for k in ks], tick_labels=lab, medianprops=dict(color="black", lw=1.5))
+        ax.set_title(ru_crop(it) + (": урожайность" if r == 0 else ": отклонения от тренда"), fontsize=10)
+        ax.set_ylabel(ylab); ax.tick_params(axis="x", labelrotation=25, labelsize=8)
+        if r == 1:
+            ax.axhline(0, color="0.5", lw=0.8)
+fig.suptitle(f"Вариация урожайности по странам, {w0}–{w1} гг.")
+fig.tight_layout()
+fig_save(fig, "fig34_boxplots")
+
+# %% [markdown]
+# Рисунок 3.4 – Диаграммы размаха урожайности (верхний ряд) и относительных отклонений от тренда (нижний ряд) по странам
+
+# %% [markdown]
+# ### 3.3. Тренд и колебания вокруг тренда (формулы (11)–(15))
+#
+# Линейный тренд (11) оценивается методом наименьших квадратов (12); качество — по (13). Относительные отклонения `d_t` — формула (14). Для проверки изменчивости во времени ряд делится на две части (первые 16 лет против последних 17) и применяется F-критерий (15) к дисперсиям отклонений [5]. В расчёте `F = s₁²/s₂²` (первая половина к второй), p-значение двустороннее, поэтому таблица показывает обе величины `s` и направление изменения. Критерий предполагает нормальность отклонений, а для урожайности она обычно не выполняется [5], поэтому результат используется как ориентир.
+#
+# Таблица 3.4 – Параметры линейного тренда и проверка изменчивости колебаний по половинам периода
+
+# %%
+rows = []
+for k, g in series.items():
+    fit, d = det_store[k]; f = f_test_halves(d)
+    sig = f["p"] < CFG["alpha"]
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "a0": fit["a0"], "a1, т/га в год": fit["a1"],
+                 "R²": fit["R2"], "p тренда": fit["p"], "s₁(d_t), %": f["s1"], "s₂(d_t), %": f["s2"],
+                 "F (15)": f["F"], "p (F)": f["p"],
+                 "Колебания во 2-й половине": f["direction"] if sig else "различия незначимы"})
+tab34 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).reset_index(drop=True)
+save_tab(tab34.round(4), "tab34_trend")
+tab34.round(4)
+
+# %%
+sig_rows = tab34[tab34["p (F)"] < CFG["alpha"]]
+weak = sig_rows[sig_rows["Колебания во 2-й половине"] == "слабее"]
+strong = sig_rows[sig_rows["Колебания во 2-й половине"] == "сильнее"]
+lst = lambda df_: ", ".join(f"{r['Страна']} ({r['Культура']})" for _, r in df_.iterrows()) or "таких рядов нет"
+a1_main = det_store[FINAL["main_row"]][0]["a1"]*1000
+say(f"По F-критерию (двусторонний, α = 0,05) различия дисперсий отклонений между половинами периода значимы у "
+    f"{len(sig_rows)} из {len(tab34)} рядов. Колебания во второй половине слабее, чем в первой, у: {lst(weak)}. "
+    f"Сильнее — у: {lst(strong)}. Для главного ряда ({ru(FINAL['main_row'][0])}, {ru_crop(FINAL['main_row'][1])}) "
+    f"средний годовой прирост выровненного уровня равен {fm(a1_main, 0)} кг/га; для сравнения, оценка для мировой "
+    f"урожайности пшеницы в [4] составляет около 33 кг/га в год (сравниваются порядки величин: объекты и периоды "
+    f"различаются).")
+
+# %%
+fit_m, d_m = det_store[FINAL["main_row"]]
+fig, ax = plt.subplots(figsize=(8.6, 4.4))
+ax.plot(main_g["year"], main_g["yield_t_ha"], "k-o", ms=3.5, lw=1.2, label="факт")
+ax.plot(main_g["year"], fit_m["yhat"], "k--", lw=1.4, label=f"тренд (11): ŷ = {fm(fit_m['a0'], 2)} + {fm(fit_m['a1'], 4)}·t")
+ax.set_xlabel("Год"); ax.set_ylabel("Урожайность, т/га")
+ax.set_title(f"Линейный тренд: {ru(FINAL['main_row'][0])} / {ru_crop(FINAL['main_row'][1])} (R² = {fm(fit_m['R2'], 2)})")
+ax.legend(fontsize=8)
+fig_save(fig, "fig35_trend_main")
+
+# %% [markdown]
+# Рисунок 3.5 – Фактическая урожайность и линейный тренд: Россия, пшеница
+
+# %% [markdown]
+# **Агрегирование по формуле (3).** Урожайность группы стран — это отношение суммарного производства к суммарной площади, а не простое среднее урожайностей: простое среднее не учитывает различия в площадях. Пример — пшеница пяти стран списка кандидатов (в расчёт входят страны, прошедшие отбор).
+#
+# Таблица 3.5 – Взвешенная и простая урожайность группы стран, 2022 г.
+
+# %%
+DEMO_YEAR = 2022
+rows = []
+for k in [k for k in SELECTED if k[1] == "Wheat"]:
+    r = series[k][series[k]["year"] == DEMO_YEAR].iloc[0]
+    rows.append({"area": k[0], "Q": r["production_t"], "A": r["area_ha"], "y": r["yield_t_ha"]})
+dd = pd.DataFrame(rows)
+Y_w = dd["Q"].sum()/dd["A"].sum(); Y_s = dd["y"].mean()
+tab35 = pd.DataFrame(
+    [{"Страна / показатель": ru(r.area), "Производство, тыс. т": r.Q/1e3, "Площадь, тыс. га": r.A/1e3,
+      "Урожайность, т/га": r.y} for r in dd.itertuples()]
+    + [{"Страна / показатель": "Группа: взвешенная по (3)", "Производство, тыс. т": dd["Q"].sum()/1e3,
+        "Площадь, тыс. га": dd["A"].sum()/1e3, "Урожайность, т/га": Y_w},
+       {"Страна / показатель": "Группа: простое среднее", "Производство, тыс. т": np.nan,
+        "Площадь, тыс. га": np.nan, "Урожайность, т/га": Y_s}]).round(3)
+save_tab(tab35, "tab35_weighted_vs_simple")
+
+# %%
+ratio_a = dd["A"].max()/dd["A"].min()
+say(f"Простое среднее ({fm(Y_s, 2)} т/га) отличается от взвешенной урожайности группы по формуле (3) "
+    f"({fm(Y_w, 2)} т/га) на {fm(abs(Y_s-Y_w), 2)} т/га ({fm(abs(Y_s-Y_w)/Y_w*100, 1)} %). Убранные площади стран в {DEMO_YEAR} г. "
+    f"различаются в {fm(ratio_a, 1)} раза (от {fk(dd['A'].min()/1e3)} до {fk(dd['A'].max()/1e3)} тыс. га), "
+    f"поэтому при агрегировании следует использовать формулу (3).")
+
+# %% [markdown]
+# ## Раздел H. Аномальные годы (Глава 3.4)
+#
+# К относительным отклонениям `d_t` каждого ряда применяются три признака: стандартизированное отклонение (16) при `|Z| > 3`; модифицированная Z-оценка (17) при `|M| > 3,5` [15]; границы межквартильного размаха (18) при `k = 1,5` (внутренние) и `k = 3` (внешние) [16]. Год считается согласованно аномальным, если его отметили не менее двух признаков; единичные срабатывания помечаются отдельно. Выявленные годы не удаляются [15]. Причины аномалий не устанавливаются предположениями: объяснение допускается только со ссылкой на источник, иначе — «причина требует проверки». Связь минимумов урожайности с минимумами осадков в литературе показана, например, для Ставропольского края [3].
+#
+# Таблица 3.6 – Годы, согласованно отмеченные признаками аномалий (не менее двух признаков из трёх)
+
+# %%
+an_rows = []; an_store = {}
+for k, g in series.items():
+    fit, d = det_store[k]; an = anomaly_flags(d); an_store[k] = an
+    for i in np.where(an["hit_z"] | an["hit_m"] | an["hit_iqr"])[0]:
+        nh = int(an["hit_z"][i]) + int(an["hit_m"][i]) + int(an["hit_iqr"][i])
+        an_rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "Год": int(g["year"][i]),
+                        "d_t, %": round(d[i], 1), "Z (16)": round(an["Z"][i], 2), "M (17)": round(an["M"][i], 2),
+                        "Z": "да" if an["hit_z"][i] else "–", "M": "да" if an["hit_m"][i] else "–",
+                        "IQR": "да" if an["hit_iqr"][i] else "–", "Признаков": nh,
+                        "Статус": "согласованная" if nh >= 2 else "единичная"})
+an_all = pd.DataFrame(an_rows)
+save_tab(an_all, "app_anomalies_full")
+tab36 = an_all[an_all["Статус"] == "согласованная"].sort_values(["Культура", "Страна", "Год"]).reset_index(drop=True)
+save_tab(tab36, "tab36_anomalies")
+
+# %% [markdown]
+# Таблица 3.7 – Три наибольших отрицательных отклонения от тренда: Россия, пшеница
+
+# %%
+d_main = det_store[FINAL["main_row"]][1]; an_m = an_store[FINAL["main_row"]]
+order = np.argsort(d_main)[:3]
+tab37 = pd.DataFrame({
+    "Год": main_g["year"].values[order], "d_t, %": d_main[order].round(1),
+    "Z (16)": an_m["Z"][order].round(2), "M (17)": an_m["M"][order].round(2),
+    "Внутри внутренних границ IQR": ["да" if not an_m["hit_iqr"][i] else "нет" for i in order],
+    "Согласованная аномалия": ["да" if an_m["consistent"][i] else "нет" for i in order]})
+save_tab(tab37, "tab37_deepest_negative_main")
+
+# %%
+cons_main = main_g["year"].values[an_m["consistent"]]
+lo_in, hi_in, lo_out, hi_out = an_m["bounds"]
+inside = int((tab37["Внутри внутренних границ IQR"] == "да").sum())
+say(f"Для главного ряда согласованно отмечены годы: {', '.join(map(str, cons_main)) or 'нет'}. Границы IQR "
+    f"составляют от {fm(lo_in, 1)} % до {fm(hi_in, 1)} % (внутренние) и от {fm(lo_out, 1)} % до {fm(hi_out, 1)} % (внешние). "
+    f"Три наибольших отрицательных отклонения (таблица 3.7) приходятся на {', '.join(map(str, tab37['Год']))} гг. "
+    f"({', '.join(f'{fm(v, 1)} %' for v in tab37['d_t, %'])}); {inside} из 3 лежат внутри внутренних границ IQR, то есть "
+    f"правило `k = 1,5` на коротком ряду консервативно и не выделяет такие провалы. Причины этих отклонений "
+    f"требуют проверки по источникам (для Ставропольского края связь минимумов урожайности с минимумами осадков "
+    f"показана в [3]).")
+
+# %% [markdown]
+# Таблица 3.8 – Число срабатываний признаков аномалий по всем рядам
+
+# %%
+tot_obs = sum(len(g) for g in series.values())
+n_z = sum(int(a["hit_z"].sum()) for a in an_store.values())
+n_m = sum(int(a["hit_m"].sum()) for a in an_store.values())
+n_i = sum(int(a["hit_iqr"].sum()) for a in an_store.values())
+n_c = sum(int(a["consistent"].sum()) for a in an_store.values())
+n_s = sum(int(a["single"].sum()) for a in an_store.values())
+tab38 = pd.DataFrame({"Признак": ["|Z| > 3 (16)", "|M| > 3,5 (17)", "Вне внутренних границ IQR, k = 1,5 (18)",
+                                  "Согласованные годы (≥ 2 признаков)", "Единичные срабатывания (1 признак)"],
+                      "Число срабатываний": [n_z, n_m, n_i, n_c, n_s]})
+save_tab(tab38, "tab38_signal_counts")
+
+# %%
+cmp_txt = "чаще" if n_m > n_z else ("реже" if n_m < n_z else "так же часто")
+say(f"Всего проанализировано {tot_obs} наблюдений; хотя бы одним признаком помечено {n_c+n_s}, согласованно — {n_c}. "
+    f"Робастный признак M срабатывает {cmp_txt}, чем классическая Z-оценка ({n_m} против {n_z} раз): "
+    f"Z-оценка на коротком ряду ограничена сверху величиной (n−1)/√n [15], а стандартное отклонение чувствительно "
+    f"к самим выбросам.")
+
+# %% [markdown]
+# Таблица 3.9 – Чувствительность согласованных аномалий к началу окна
+
+# %%
+rows = []
+EARLY_END = 1997
+for k, g in series.items():
+    an = an_store[k]; cy = g["year"].values[an["consistent"]]
+    m0 = full_row_metrics(pool_series[k], *CFG["window_probe"])
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]),
+                 f"Согл. аномалий, {w0}–{w1}": len(cy), f"из них в {w0}–{EARLY_END}": int((cy <= EARLY_END).sum()),
+                 f"Согл. аномалий, {CFG['window_probe'][0]}–{w1}": m0["n_anom"] if m0 else np.nan,
+                 f"R², {w0}–{w1}": round(det_store[k][0]["R2"], 3),
+                 f"R², {CFG['window_probe'][0]}–{w1}": round(m0["R2"], 3) if m0 else np.nan})
+tab39 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).reset_index(drop=True)
+save_tab(tab39, "tab39_start_sensitivity")
+
+# %%
+c_full = int(tab39.iloc[:, 2].sum()); c_early = int(tab39.iloc[:, 3].sum()); c_probe = int(tab39.iloc[:, 4].sum())
+say(f"Из {c_full} согласованных аномалий окна {w0}–{w1} {c_early} ({fm(c_early/max(c_full, 1)*100, 0)} %) приходятся на "
+    f"{w0}–{EARLY_END} гг.; при начале окна в {CFG['window_probe'][0]} г. число согласованных аномалий равно {c_probe}. "
+    f"Аномалии в начале ряда, таким образом, чувствительны к выбору окна и к линейной форме тренда, и их "
+    f"интерпретация требует осторожности.")
+
+# %%
+fig, ax = plt.subplots(figsize=(8.6, 4.4))
+yrs_m = main_g["year"].values
+ax.bar(yrs_m, d_main, color="0.45", width=0.8)
+for v, ls, lab in ((lo_in, ":", "внутренние границы IQR (k = 1,5)"), (hi_in, ":", None),
+                   (lo_out, "--", "внешние границы IQR (k = 3)"), (hi_out, "--", None)):
+    ax.axhline(v, color="black", ls=ls, lw=1.1, label=lab)
+ax.axhline(0, color="black", lw=0.8)
+idx = np.where(an_m["consistent"])[0]
+ax.scatter(yrs_m[idx], d_main[idx], s=110, facecolors="none", edgecolors="black", linewidths=1.6,
+           label="согласованная аномалия", zorder=3)
+for i in idx:
+    ax.annotate(str(int(yrs_m[i])), (yrs_m[i], d_main[i]), textcoords="offset points", xytext=(0, 7),
+                ha="center", fontsize=8)
 ax.set_xlabel("Год"); ax.set_ylabel("d_t, %")
+ax.set_title(f"Отклонения от тренда d_t (14): {ru(FINAL['main_row'][0])} / {ru_crop(FINAL['main_row'][1])}")
+ax.legend(fontsize=8, loc="upper center", bbox_to_anchor=(0.5, -0.16), ncol=3, frameon=False)
 fig_save(fig, "fig36_anomaly_main")
-"""))
-cells.append(md("""
-Рисунок 3.6 – Временной ряд отклонений от тренда с зонами аномальности: Россия, пшеница
 
-Обведены годы, отмеченные хотя бы одним признаком; согласованная аномалия (≥ 2 признаков) на ряду одна — 1992 г. (+39,6 %).
-"""))
+# %% [markdown]
+# Рисунок 3.6 – Относительные отклонения от тренда и границы IQR: Россия, пшеница (пунктир — внешние границы, точки — внутренние; кружком отмечены согласованные аномалии)
 
-# ---------------- I ----------------
-cells.append(md("""
-## Раздел I. Экстраполяция тренда и контроль точности (Глава 3.5)
+# %% [markdown]
+# ## Раздел I. Экстраполяция тренда и проверка точности (Глава 3.5)
+#
+# Это единственный «прогнозный» элемент работы; он остаётся простой статистикой без обучения моделей. Линейный тренд, оценённый по обучающему периоду 1992–2019 гг., экстраполируется по (19) на контрольный период 2020–2024 гг.; точность оценивается показателями MAE, RMSE, MAPE (20) [17]. Ориентиром служит среднее последних трёх лет обучающей части. Для оценки на 2025–2026 гг. тренд заново оценивается по всему ряду 1992–2024 гг. (обучающая часть нужна только для проверки точности); интервал — 95 %-й предсказательный для отдельного наблюдения [22; 23].
+#
+# Таблица 3.10 – Точность экстраполяции тренда и ориентира на контрольном периоде 2020–2024 гг.
 
-Справочный элемент: цель работы — анализ, а не прогноз. Обучение 1992–2019, контроль 2020–2024; тренд (19), ошибки MAE/RMSE/MAPE (20) [17], ориентир — среднее последних трёх лет; затем экстраполяция на 2025–2026 с доверительным интервалом (`get_prediction` [22]).
-"""))
-cells.append(code("""
-pred_rows = []
-for (a, it), (yrs, d, _, _) in det_store.items():
-    tr_m = (yrs >= CFG["train"][0]) & (yrs <= CFG["train"][1])
-    ho_m = (yrs >= CFG["holdout"][0]) & (yrs <= CFG["holdout"][1])
-    y = series[(a, it)]["yield_t_ha"].values
-    fit_tr, yhat = extrapolate(yrs[tr_m], y[tr_m], yrs[ho_m])
-    base = baseline_last3(y[tr_m], int(ho_m.sum()))
-    m1 = accuracy_metrics(y[ho_m], yhat); m2 = accuracy_metrics(y[ho_m], base)
-    pred_rows.append({"area": a, "item": CROP_RU[it], "MAE тренд": round(m1["MAE"], 3),
-                      "RMSE тренд": round(m1["RMSE"], 3), "MAPE тренд, %": round(m1["MAPE"], 1),
-                      "MAE база": round(m2["MAE"], 3), "MAPE база, %": round(m2["MAPE"], 1),
-                      "тренд лучше базы": m1["MAE"] < m2["MAE"]})
-tab37 = pd.DataFrame(pred_rows)
-tab37.to_csv(os.path.join(TABLES, "tab37_holdout.csv"), index=False)
-tab37
-"""))
-cells.append(md("""
-Таблица 3.7 – Контроль точности на отложенном фрагменте 2020–2024
+# %%
+tr0, tr1 = CFG["train"]; ho0, ho1 = CFG["holdout"]
+rows = []
+for k, g in series.items():
+    gt_ = g[(g["year"] >= tr0) & (g["year"] <= tr1)]; gh_ = g[(g["year"] >= ho0) & (g["year"] <= ho1)]
+    if len(gh_) == 0 or len(gt_) < CFG["min_years"]:
+        continue
+    _, yp = extrapolate(gt_["year"].values, gt_["yield_t_ha"].values, gh_["year"].values)
+    mt = accuracy_metrics(gh_["yield_t_ha"].values, yp)
+    mb = accuracy_metrics(gh_["yield_t_ha"].values, baseline_last3(gt_["yield_t_ha"].values, len(gh_)))
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]),
+                 "MAE тренд, т/га": mt["MAE"], "RMSE тренд, т/га": mt["RMSE"], "MAPE тренд, %": mt["MAPE"],
+                 "MAE ориентир, т/га": mb["MAE"], "RMSE ориентир, т/га": mb["RMSE"], "MAPE ориентир, %": mb["MAPE"],
+                 "Тренд точнее ориентира (MAE)": "да" if mt["MAE"] < mb["MAE"] else "нет"})
+tab310 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).round(3).reset_index(drop=True)
+save_tab(tab310, "tab310_holdout")
 
-Честный вывод: линейная экстраполяция превосходит ориентир «среднее последних трёх лет» далеко не везде — на горизонте пятилетки усреднение уровня часто устойчивее экстраполяции наклона. Это ещё раз обосновывает отказ от прогноза как цели работы.
-"""))
-cells.append(code("""
-a, it = FINAL["main_row"]
-g = series[(a, it)]; y = g.yield_t_ha.values; yrs = g.year.values
-tr_m = (yrs >= CFG["train"][0]) & (yrs <= CFG["train"][1])
-fit_tr = trend_fit(yrs[tr_m], y[tr_m])
-fut = np.arange(CFG["forecast"][0], CFG["forecast"][1]+1)
-pr = fit_tr["ols"].get_prediction(sm.add_constant(fut.astype(float))).summary_frame(alpha=0.05)
-tab38 = pd.DataFrame({"Год": fut, "Оценка, т/га": pr["mean"].round(2),
-                      "ДИ 95 % нижняя": pr["obs_ci_lower"].round(2),
-                      "ДИ 95 % верхняя": pr["obs_ci_upper"].round(2)})
-tab38.to_csv(os.path.join(TABLES, "tab38_extrapolation.csv"), index=False)
-tab38
-"""))
-cells.append(md("""
-Таблица 3.8 – Экстраполяция тренда главного ряда на 2025–2026 гг.
+# %%
+nb_ = int((tab310["Тренд точнее ориентира (MAE)"] == "да").sum()); nn = len(tab310)
+if nb_ >= 0.7*nn:
+    concl = "в большинстве рядов экстраполяция тренда точнее простого усреднения уровня"
+elif nb_ <= 0.5*nn:
+    concl = ("устойчивого преимущества экстраполяции тренда над простым усреднением уровня на горизонте пяти лет "
+             "нет, поэтому оценку по тренду следует рассматривать только как справочную")
+else:
+    concl = "преимущество экстраполяции тренда над простым усреднением уровня неоднозначно"
+say(f"По MAE экстраполяция тренда точнее ориентира у {nb_} из {nn} рядов; медианная MAPE тренда равна "
+    f"{fm(tab310['MAPE тренд, %'].median(), 1)} %, ориентира — {fm(tab310['MAPE ориентир, %'].median(), 1)} %. "
+    f"Вывод: {concl}.")
 
-Это экстраполяция тренда, не прогноз с гарантией: доверительный интервал корректен только при выполнении предпосылок (независимость, гомоскедастичность ошибок), нарушаемых засухами.
-"""))
-cells.append(code("""
-fig, ax = plt.subplots(figsize=(8, 4.2))
-ax.plot(yrs, y, "ko-", ms=4, lw=1, label="факт 1992–2024")
-xs = np.arange(CFG["train"][0], CFG["forecast"][1]+1)
-pf = fit_tr["ols"].get_prediction(sm.add_constant(xs.astype(float))).summary_frame(alpha=0.05)
-ax.plot(xs, pf["mean"], "b--", label="тренд обучения 1992–2019")
-ax.fill_between(xs, pf["obs_ci_lower"], pf["obs_ci_upper"], color="blue", alpha=0.15, label="ДИ 95 %")
-ax.axvspan(CFG["holdout"][0], CFG["holdout"][1], color="orange", alpha=0.12, label="контроль 2020–2024")
-ax.set_title("Экстраполяция тренда (19): Россия / пшеница")
-ax.set_xlabel("Год"); ax.set_ylabel("т/га"); ax.legend(fontsize=8)
+# %% [markdown]
+# Таблица 3.11 – Экстраполяция линейного тренда главного ряда на 2025–2026 гг.
+
+# %%
+f0, f1 = CFG["forecast"]; fyears = np.arange(f0, f1+1)
+fit_all = det_store[FINAL["main_row"]][0]                    # тренд по всему ряду 1992–2024
+mean_f, lo_f, hi_f = prediction_interval(fit_all, fyears)
+gtr = main_g[(main_g["year"] >= tr0) & (main_g["year"] <= tr1)]
+fit_tr, yp_tr = extrapolate(gtr["year"].values, gtr["yield_t_ha"].values, fyears)
+tab311 = pd.DataFrame({"Год": fyears, "Оценка по тренду 1992–2024, т/га": mean_f,
+                       "Нижняя граница ПИ 95 %": lo_f, "Верхняя граница ПИ 95 %": hi_f,
+                       "Для сравнения: тренд 1992–2019, т/га": yp_tr}).round(2)
+save_tab(tab311, "tab311_extrapolation")
+
+# %%
+say(f"Оценка на {f0} г. по тренду 1992–2024 равна {fm(mean_f[0], 2)} т/га (предсказательный интервал "
+    f"{fm(lo_f[0], 2)}–{fm(hi_f[0], 2)}), по тренду 1992–2019 — {fm(yp_tr[0], 2)} т/га: добавление наблюдений 2020–2024 гг. "
+    f"сдвигает оценку на {mean_f[0]-yp_tr[0]:+.2f} т/га. Это экстраполяция тренда, а не прогноз с гарантией: "
+    f"интервал отражает только случайный разброс вокруг линейного тренда.")
+
+# %%
+fig, ax = plt.subplots(figsize=(8.6, 4.4))
+ax.axvspan(ho0-0.5, ho1+0.5, facecolor="none", edgecolor="0.5", hatch="//", alpha=0.6, label="контрольный период 2020–2024")
+ax.plot(main_g["year"], main_g["yield_t_ha"], "k-o", ms=3.5, lw=1.2, label="факт 1992–2024")
+xx = np.arange(w0, f1+1)
+m_all, l_all, h_all = prediction_interval(fit_all, xx)
+ax.plot(xx, m_all, "k--", lw=1.4, label="тренд 1992–2024 (оценка на 2025–2026)")
+ax.fill_between(xx, l_all, h_all, color="0.6", alpha=0.25, label="предсказательный интервал 95 %")
+ax.plot(np.arange(tr0, f1+1), fit_tr["a0"]+fit_tr["a1"]*np.arange(tr0, f1+1), color="0.4", ls=":", lw=1.4,
+        label="тренд 1992–2019 (для сравнения)")
+ax.set_xlabel("Год"); ax.set_ylabel("Урожайность, т/га")
+ax.set_title(f"Экстраполяция тренда (19): {ru(FINAL['main_row'][0])} / {ru_crop(FINAL['main_row'][1])}")
+ax.legend(fontsize=7.5, loc="upper left")
 fig_save(fig, "fig37_extrapolation")
-"""))
-cells.append(md("Рисунок 3.7 – Экстраполяция линейного тренда с доверительным интервалом: Россия, пшеница"))
 
-# ---------------- J ----------------
-cells.append(md("""
-## Раздел J. Проверка устойчивости и выводы (Глава 3.6)
+# %% [markdown]
+# Рисунок 3.7 – Экстраполяция линейного тренда на 2025–2026 гг. с предсказательным интервалом: Россия, пшеница
 
-Три проверки главного ряда: окно 1961–2024 против 1992–2024; без 2024 г. (флаг E); `statsmodels.OLS` против `scipy.stats.linregress`. Затем сводная таблица ключевых показателей и практические выводы.
-"""))
-cells.append(code("""
-gm = pivot_series(df, *FINAL["main_row"]).reset_index()
-m_full = full_row_metrics(gm, *CFG["window_full"])
-m_rec = full_row_metrics(gm, *CFG["window_recent"])
-m_no24 = full_row_metrics(gm[gm.year != 2024], *CFG["window_recent"])
-lr = stats.linregress(gm.year.values.astype(float), gm.yield_t_ha.values.astype(float))
-fit_ols = trend_fit(gm.year.values, gm.yield_t_ha.values)
-robust = pd.DataFrame({
-    "показатель": ["n", "a1, т/га/год", "R2", "V_raw, %", "согл. аномалий", "a1 OLS vs linregress"],
-    "окно 1961–2024": [m_full["n"], round(m_full["a1"], 3), round(m_full["R2"], 3), round(m_full["V_raw"], 1), m_full["n_anom"], ""],
-    "окно 1992–2024": [m_rec["n"], round(m_rec["a1"], 3), round(m_rec["R2"], 3), round(m_rec["V_raw"], 1), m_rec["n_anom"], ""],
-    "без 2024 г.": [m_no24["n"], round(m_no24["a1"], 3), round(m_no24["R2"], 3), round(m_no24["V_raw"], 1), m_no24["n_anom"], ""],
-    "все годы (OLS)": ["", "", "", "", "", f"a1 = {fit_ols['a1']:.6f} vs {lr.slope:.6f}"]})
-robust.to_csv(os.path.join(TABLES, "tab39_robustness.csv"), index=False)
-robust
-"""))
-cells.append(md("""
-Таблица 3.9 – Проверки устойчивости главного ряда
+# %% [markdown]
+# ## Раздел J. Проверка устойчивости и выводы (Глава 3.6)
+#
+# Устойчивость показателей главного ряда проверяется тремя способами: сдвигом начала окна (1992 → 2000), исключением 2024 г. (оценочные значения E) и сверкой алгоритма МНК (`statsmodels.OLS` и `scipy.stats.linregress`). Влияние окна 1961–2024 оценено на рядах с полной историей в таблице 2.6: для главного ряда (данные с 1992 г.) такое окно невозможно.
+#
+# Таблица 3.12 – Чувствительность показателей главного ряда
 
-Наклон тренда пшеницы России устойчив к выбору окна и исключению оценочного 2024 г.; OLS и linregress дают совпадающие оценки (одна и та же задача НММ). Окно 1961–2024 включает советский период с иной технологической режимностью и меняет R² — дополнительное обоснование выбора окна 1992–2024.
-"""))
-cells.append(code("""
-key = []
-for (a, it), (yrs, d, fit, an) in det_store.items():
-    v0 = variation(series[(a, it)]["yield_t_ha"].values)
-    key.append({"area": a, "item": CROP_RU[it], "среднее, т/га": round(v0["mean"], 2),
-                "V, %": round(v0["V"], 1), "σ d_t, %": round(np.std(d, ddof=1), 1),
-                "a1, кг/га/год": round(fit["a1"]*1000, 1), "R2": round(fit["R2"], 3),
-                "согл. аномалий": int(an["consistent"].sum()),
-                "годы согл. аномалий": ", ".join(str(int(y)) for y in yrs[an["consistent"]])})
-tab40 = pd.DataFrame(key)
-tab40.to_csv(os.path.join(TABLES, "tab40_key_metrics.csv"), index=False)
-tab40
-"""))
-cells.append(md("""
-Таблица 3.10 – Ключевые показатели итоговых рядов
+# %%
+variants = [("Окно 1992–2024 (основное)", (1992, 2024)), ("Окно 2000–2024", CFG["window_probe"]),
+            ("Окно 1992–2023 (без 2024 г.)", (1992, 2023))]
+rows = []
+for name, win in variants:
+    m = full_row_metrics(pool_series[FINAL["main_row"]], *win)
+    rows.append({"Вариант": name, "n": m["n"], "a1, кг/га в год": m["a1"]*1000, "R²": m["R2"],
+                 "V, %": m["V_raw"], "σ(d_t), %": m["s_det"], "Согласованных аномалий": m["n_anom"]})
+lr = stats.linregress(main_g["year"].values, main_g["yield_t_ha"].values)
+rows.append({"Вариант": "Сверка МНК: scipy.stats.linregress (окно 1992–2024)", "n": len(main_g),
+             "a1, кг/га в год": lr.slope*1000, "R²": lr.rvalue**2, "V, %": np.nan, "σ(d_t), %": np.nan,
+             "Согласованных аномалий": np.nan})
+tab312 = pd.DataFrame(rows)
+tab312["n"] = tab312["n"].astype(int); tab312["Согласованных аномалий"] = tab312["Согласованных аномалий"].astype("Int64")
+tab312 = tab312.round(3)
+save_tab(tab312, "tab312_robustness")
 
-**Практические выводы и рекомендации.**
-1. Максимальный риск колебаний — Казахстан (V ≈ 24 % при слабом тренде): мониторинг вести по уровню, трендовые методы неприменимы.
-2. Во Франции тренд урожайности за 1992–2024 исчерпан (a1 ≈ 3 кг/га/год, R² ≈ 0): такие страны корректно сравнивать по абсолютному уровню, а не по темпам.
-3. Главный ряд (Россия/пшеница): тренд значим (≈ 53 кг/га/год — тот же порядок, что мировая оценка 33 кг/га/год [4]), вариация умеренная (σ d_t ≈ 13 %). Единственная согласованная аномалия — 1992 г.; засухи 1998 и 2010 гг. [3] в отклонениях от тренда не выделяются, поэтому основной риск ряда — сам трендовый рост, а не редкие провалы. Рекомендация: мониторинг d_t с порогом по модифицированной Z-оценке (3,5) и сигнализацией при совпадении ≥ 2 признаков.
-4. Кукуруза — самая «аномальная» культура набора (Казахстан: 5 согласованных аномалий; США: преобладание одиночных срабатываний — причина требует проверки).
-5. При межстрановых сравнениях учитывать флаги качества (2024 г. преимущественно E) и считать групповые показатели по формуле (3), а не простым средним.
-"""))
+# %%
+core3 = tab312.iloc[:3]
+a1_rng = (core3["a1, кг/га в год"].min(), core3["a1, кг/га в год"].max())
+r2_rng = (core3["R²"].min(), core3["R²"].max())
+spread = (a1_rng[1]-a1_rng[0])/core3["a1, кг/га в год"].mean()
+say(f"Годовой прирост тренда главного ряда в проверенных вариантах окна — от {fm(a1_rng[0], 0)} до {fm(a1_rng[1], 0)} кг/га, "
+    f"R² — от {fm(r2_rng[0], 2)} до {fm(r2_rng[1], 2)}; разброс прироста составляет {fm(spread*100, 0)} % от среднего, что "
+    f"{'позволяет считать оценку тренда устойчивой' if spread < 0.2 else 'говорит о заметной чувствительности оценки тренда к выбору окна'}. "
+    f"Наклон по OLS и по linregress {'совпадает' if abs(tab312.iloc[0]['a1, кг/га в год']-tab312.iloc[3]['a1, кг/га в год']) < 1e-6 else 'различается'} "
+    f"(это сверка реализации, а не независимая проверка).")
 
-# ---------------- K ----------------
-cells.append(md("""
-## Раздел K. Экспорт результатов (Приложения)
+# %% [markdown]
+# Таблица 3.13 – Ключевые показатели итоговых рядов, 1992–2024 гг.
 
-Таблицы — `outputs/tables/*.csv`, рисунки — `outputs/figures/*.png` (dpi = 220). В приложения переносятся: пример входных данных, полная разведочная таблица, полная таблица аномалий, сводная таблица метрик.
-"""))
-cells.append(code("""
-sample_in = df.head(10).copy()
-sample_in.to_csv(os.path.join(TABLES, "app_input_sample.csv"), index=False)
-anom.to_csv(os.path.join(TABLES, "app_anomalies_full.csv"), index=False)
-import glob
-print("Таблицы:", sorted(os.path.basename(p) for p in glob.glob(os.path.join(TABLES, "*.csv"))))
-print("Рисунки:", sorted(os.path.basename(p) for p in glob.glob(os.path.join(FIGURES, "*.png"))))
-sample_in
-"""))
-cells.append(md("""
-## Список правок текста Главы 1 (для переноса в Word)
+# %%
+rows = []
+for k, g in series.items():
+    fit, d = det_store[k]; v = variation(g["yield_t_ha"].values); vd = variation(d)
+    an = an_store[k]
+    rows.append({"Страна": ru(k[0]), "Культура": ru_crop(k[1]), "n": len(g), "ȳ, т/га": v["mean"],
+                 "a1, кг/га в год": fit["a1"]*1000, "R²": fit["R2"], "p тренда": fit["p"], "V, %": v["V"],
+                 "σ(d_t), %": vd["s"], "MAD(d_t), %": vd["MAD"], "Согл. аномалий": int(an["consistent"].sum()),
+                 "Единичных": int(an["single"].sum()),
+                 "Доля флага A": float((pool_series[k].query(f"{w0} <= year <= {w1}")["flag"] == "A").mean())})
+tab313 = pd.DataFrame(rows).sort_values(["Культура", "Страна"]).round(3).reset_index(drop=True)
+save_tab(tab313, "tab313_key_metrics")
 
-1. **Формулы (19)–(20):** добавить в п. 1.2 подраздел «Экстраполяция тренда и метрики точности» — (19) ŷ(τ) = a0 + a1·τ; (20) MAE, RMSE, MAPE со ссылкой на [17] (в существующем тексте на [17] никто не ссылался). Использованы в разделе I.
-2. **Нумерация таблиц Главы 1:** текст п. 1.3 ссылается на «таблицу 1.3», подпись под ней — «Таблица 1.2»; исправить ссылку на «таблицу 1.2».
-3. **Единицы:** в используемой нормализованной выгрузке FAO Unit = «kg per ha» (не hg/ha); в формуле (2) коэффициент пересчёта 1000, а не 10000. Текст Главы 1 требует уточнения.
-4. **Источник [20]** использован в разделе B (набор данных; пакет faostat как альтернатива локальному CSV). **[26]–[28]** в главах 2–3 не цитируются — рекомендуется убрать их из списка либо сослаться на них в заключении.
-5. **Задачи 5–6 введения** верны после выбора набора: задача 5 реализована (5 стран × 3 культуры); задача 6 трактуется как анализ тренда со справочной экстраполяцией (раздел I при желании сокращается до абзаца без изменения нумерации).
-"""))
+# %%
+t = tab313
+top = lambda col, n=3, asc=False: "; ".join(f"{r['Страна']} ({r['Культура']}, {fm(r[col], 1)} %)"
+                                            for _, r in t.sort_values(col, ascending=asc).head(n).iterrows())
+strong_t = t[t["R²"] >= 0.8]; weak_t = t[t["R²"] < 0.3]
+by_crop = t.groupby("Культура")["Согл. аномалий"].sum()
+crop_txt = ", ".join(f"{c} — {int(n)}" for c, n in by_crop.sort_values(ascending=False).items())
+lst2 = lambda df_: ", ".join(f"{r['Страна']} ({r['Культура']}, R² = {fm(r['R²'], 3)})" for _, r in df_.iterrows()) or "таких рядов нет"
+say("**Практически значимые выводы** (по таблицам 3.3–3.13):\n\n"
+    f"1. Наибольший коэффициент вариации исходного ряда: {top('V, %')}. Наибольшие колебания вокруг тренда по σ(d_t): {top('σ(d_t), %')}.\n"
+    f"2. Выраженный линейный тренд (R² ≥ 0,8): {lst2(strong_t)}. Слабый тренд (R² < 0,3): {lst2(weak_t)}; для таких рядов линейный "
+    f"тренд описывает динамику плохо, и мониторинг целесообразно вести по уровню и размаху, а не по трендовым показателям.\n"
+    f"3. Согласованные аномалии по культурам: {crop_txt} (всего {int(by_crop.sum())}); {c_early} из {c_full} приходятся на {w0}–{EARLY_END} гг. "
+    f"и зависят от начала окна (таблица 3.9).\n"
+    f"4. Главный ряд ({ru(FINAL['main_row'][0])}, {ru_crop(FINAL['main_row'][1])}): прирост тренда около {fm(a1_main, 0)} кг/га в год, "
+    f"σ(d_t) = {fm(t[(t['Страна'] == ru(FINAL['main_row'][0])) & (t['Культура'] == ru_crop(FINAL['main_row'][1]))]['σ(d_t), %'].iloc[0], 1)} %, "
+    f"согласованные аномалии: {', '.join(map(str, cons_main)) or 'нет'}; наибольшие отрицательные отклонения — "
+    f"{', '.join(map(str, tab37['Год']))} гг. (таблица 3.7), причины требуют проверки по источникам.\n"
+    f"5. Экстраполяция тренда: {concl}.\n"
+    f"6. При агрегировании по группе стран применять формулу (3): простое среднее смещает результат (таблица 3.5).")
 
-nb = {"cells": cells,
-      "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
-                   "language_info": {"name": "python", "version": sys.version.split()[0]}},
-      "nbformat": 4, "nbformat_minor": 5}
-with open("kp_yield_analysis.ipynb", "w", encoding="utf-8") as f:
-    json.dump(nb, f, ensure_ascii=False, indent=1)
-print("OK cells:", len(cells))
+# %% [markdown]
+# **Предложения и рекомендации (по результатам анализа).**
+#
+# 1. Для выявления аномальных лет использовать относительные отклонения от тренда `d_t` и правило согласованности (не менее двух признаков из трёх); одиночные срабатывания проверять отдельно, а не исключать автоматически.
+# 2. Перед трендовым анализом оценивать качество линейного тренда (R², значимость наклона); для рядов со слабым трендом вести мониторинг по уровню и размаху.
+# 3. Учитывать флаги качества и оценочный характер последнего года (раздел J), а при сравнении стран — методологию расчёта урожайности в источнике [6].
+# 4. Агрегировать урожайность по формуле (3) (производство / площадь), а не простым средним.
+# 5. Использовать экстраполяцию тренда только как справочный ориентир, сопоставляя её с простым усреднением уровня.
+# 6. Воспроизводимость: фиксировать параметры в конфигурации, сохранять исходные и промежуточные данные и журнал очистки [28].
+
+# %% [markdown]
+# ## Раздел K. Экспорт и приложения
+
+# %%
+sample_in = df[(df["area"] == FINAL["main_row"][0]) & (df["item"] == FINAL["main_row"][1])] \
+    .sort_values(["element", "year"]).head(10).copy()
+for c in ("area", "item", "element", "flag"):
+    sample_in[c] = sample_in[c].astype(str)
+save_tab(sample_in, "app_input_sample")
+save_tab(tab313.head(10), "app_output_sample")
+print("Таблицы, сохранённые в этом прогоне:")
+for f in sorted(set(ARTIFACTS["tables"])):
+    print("  outputs/tables/" + f)
+print("Рисунки, сохранённые в этом прогоне:")
+for f in sorted(set(ARTIFACTS["figures"])):
+    print("  outputs/figures/" + f)
+
+# %% [markdown]
+# **Приложения (для Word):** А — пример входных данных (`app_input_sample.csv`); Б — пример выходных данных (`app_output_sample.csv`, полная таблица `tab313_key_metrics.csv`); В — разведочная таблица пула (`scouting_full.csv`); Г — полный список аномальных годов (`app_anomalies_full.csv`); Д — полная таблица динамики главного ряда (`tab31_dynamics_main.csv`).
+#
+# ## Правки текста Глав 1–2 для переноса в Word
+#
+# 1. **Формула (2) и единица урожайности.** Делитель определяется по данным (раздел B). Для использованной выгрузки урожайность выражена в кг/га и делитель равен 1000; в ранних версиях FAO — гг/га (делитель 10 000). В п. 1.2 указать обе единицы и привязать формулу (2) к используемой выгрузке.
+# 2. **Формулы (19)–(20).** Таблица этапов в п. 1.3 ссылается на (19)–(20), но в п. 1.2 после (18) формул нет. Добавить подраздел: (19) — экстраполяция линейного тренда; (20) — MAE, RMSE, MAPE [17].
+# 3. **Формула (15).** Уточнить: `F = s₁²/s₂²` (первая половина периода к второй), p-значение двустороннее; в таблице показываются обе величины `s` и направление изменения.
+# 4. **Нумерация таблиц.** В п. 1.3 текст ссылается на «таблицу 1.3», подпись таблицы — «Таблица 1.2»: привести в соответствие.
+# 5. **Список источников.** Источник [20] (пакет `faostat`) упомянуть в п. 2.1 как альтернативу; [18; 19] — в п. 2.1 (загрузка); [26; 27] — при описании рисунков; [28] — при описании воспроизводимости. Источники без ссылок в тексте убрать из списка.
+# 6. **Терминология.** Вместо «доверительный интервал» для экстраполяции писать «предсказательный интервал».
+# 7. **Задачи введения.** Задача 5: набор определяется критериями раздела F (до 5 стран × 3 культуры; фактическое число рядов указано в таблице 2.5); задача 6 трактуется как выявление аномальных лет и экстраполяция тренда без построения моделей.
+# 8. **Оформление.** В Word подписи таблиц ставить над таблицами, рисунков — под рисунками; нумерация по главам (2.x, 3.x); практическая часть — 10–15 страниц печатного текста.
+
+'''
+
+def parse(src):
+    cells, cur = [], None
+    for line in src.splitlines():
+        if line.startswith("# %%"):
+            if cur is not None:
+                cells.append(cur)
+            tag = line[4:].strip()
+            cur = {"kind": "markdown" if tag.startswith("[markdown]") else "code", "tag": tag, "lines": []}
+        elif cur is not None:
+            cur["lines"].append(line)
+    if cur is not None:
+        cells.append(cur)
+    for c in cells:
+        lines = c["lines"]
+        if c["kind"] == "markdown":
+            lines = [l[2:] if l.startswith("# ") else ("" if l.strip() == "#" else l) for l in lines]
+        while lines and not lines[0].strip():
+            lines.pop(0)
+        while lines and not lines[-1].strip():
+            lines.pop()
+        c["text"] = "\n".join(lines)
+    return cells
+
+def to_notebook(cells):
+    nb_cells = []
+    for i, c in enumerate(cells):
+        src = c["text"].splitlines(keepends=True)
+        base = {"id": f"kp-{i:03d}", "metadata": {}, "source": src}
+        if c["kind"] == "markdown":
+            nb_cells.append({"cell_type": "markdown", **base})
+        else:
+            nb_cells.append({"cell_type": "code", "execution_count": None, "outputs": [], **base})
+    return {"cells": nb_cells, "nbformat": 4, "nbformat_minor": 5,
+            "metadata": {"kernelspec": {"display_name": "Python 3", "language": "python", "name": "python3"},
+                         "language_info": {"name": "python"}}}
+
+def write_core(cells):
+    body = "\n\n".join(c["text"] for c in cells if c["kind"] == "code" and c["tag"] == "core")
+    header = ('''# -*- coding: utf-8 -*-
+"""kp_core.py — ядро расчётов курсового проекта (формулы (1)–(20) текста Главы 1).
+
+ФАЙЛ СГЕНЕРИРОВАН build_notebook.py из ячеек раздела A ноутбука (тег `core`); вручную не редактировать.
+Загрузка данных, аудит, статистические функции — те же, что выполняются в kp_yield_analysis.ipynb.
+"""
+import os, re, time, math, json
+import numpy as np
+import pandas as pd
+from scipy import stats
+import statsmodels.api as sm
+
+''')
+    with open(CORE_PATH, "w", encoding="utf-8") as f:
+        f.write(header + body + "\n")
+
+def execute(nb_path):
+    import nbformat
+    from nbclient import NotebookClient
+    nb = nbformat.read(nb_path, as_version=4)
+    NotebookClient(nb, timeout=1800, kernel_name="python3", resources={"metadata": {"path": HERE}}).execute()
+    nbformat.write(nb, nb_path)
+
+if __name__ == "__main__":
+    cells = parse(SRC)
+    with open(NB_PATH, "w", encoding="utf-8") as f:
+        json.dump(to_notebook(cells), f, ensure_ascii=False, indent=1)
+    write_core(cells)
+    print(f"Ноутбук: {len(cells)} ячеек -> {NB_PATH}")
+    if "--execute" in sys.argv:
+        execute(NB_PATH)
+        print("Ноутбук выполнен.")

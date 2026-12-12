@@ -1,0 +1,8 @@
+{
+ "rows_total_scanned": 4209110,
+ "rows_elements": 3341945,
+ "rows_cereals": 233879,
+ "seconds": 3.7,
+ "units": null,
+ "source": "полный прогон по исходному CSV (предыдущая версия ноутбука); исходный CSV хранится в Git LFS"
+}

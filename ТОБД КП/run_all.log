@@ -1,6 +1,5 @@
-nohup: ignoring input
-[NbConvertApp] Converting notebook kp_yield_analysis.ipynb to notebook
-/usr/local/lib/python3.12/site-packages/nbformat/validator.py:434: MissingIDFieldWarning: Cell is missing an id field, this will become a hard error in future nbformat versions. You may want to use `normalize()` on your notebooks before validations (available since nbformat 5.1.4). Previous versions of nbformat are fixing this issue transparently, and will stop doing so in the future.
-  _validate(nbdict, ref, version, version_minor, relax_add_props)
-[IPKernelApp] WARNING | Kernel is running over TCP without encryption. All communication (including code and outputs) is sent in plain text and is susceptible to eavesdropping. Use IPC transport or launch with kernel manager-provisioned CurveZMQ keys to enable transport encryption.
-[NbConvertApp] Writing 849475 bytes to kp_yield_analysis.ipynb
+Запуск: python build_notebook.py --execute
+Окружение: Python 3.12.3; pandas 2.3.1, numpy 2.3.1, scipy 1.16.0, matplotlib 3.10.3, seaborn 0.13.2, statsmodels 0.15.0, pyarrow 20.0.0 (версии из requirements.txt)
+Режим загрузки данных: кэш data/interim/cereals.parquet + load_meta.json (исходный CSV в репозитории — Git LFS-указатель, объект не был скачан).
+Для полного прогона по исходному CSV: git lfs pull, затем python build_notebook.py --execute.
+Результат: выполнено 58 ячеек кода, ошибок 0.
