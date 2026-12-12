@@ -1,0 +1,16 @@
+area,item,n,без пропусков,доля A,R2,"V_raw, %",согл. аномалий
+Russian Federation,пшеница,33,True,0.939,0.789,26.0,1
+Russian Federation,ячмень,33,True,0.939,0.678,21.1,0
+Russian Federation,кукуруза,33,True,0.939,0.816,35.4,1
+Kazakhstan,пшеница,33,True,1.0,0.168,24.0,0
+Kazakhstan,ячмень,33,True,1.0,0.276,24.6,0
+Kazakhstan,кукуруза,33,True,1.0,0.883,30.5,5
+France,пшеница,33,True,1.0,0.004,7.8,1
+France,ячмень,33,True,1.0,0.038,8.5,0
+France,кукуруза,33,True,1.0,0.12,8.6,0
+United States of America,пшеница,33,True,1.0,0.678,10.5,0
+United States of America,ячмень,33,True,1.0,0.644,11.2,0
+United States of America,кукуруза,33,True,1.0,0.76,14.3,3
+China,пшеница,33,True,1.0,0.97,18.0,2
+China,ячмень,33,True,0.485,0.427,14.7,0
+China,кукуруза,33,True,0.939,0.882,11.8,4

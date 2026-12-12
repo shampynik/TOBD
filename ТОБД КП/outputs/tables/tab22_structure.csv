@@ -1,0 +1,8 @@
+Поле,Тип в срезе,Содержание,Справочник
+Area Code / Area,int16 / category,страна или регион-агрегат,AreaCodes.csv
+Item Code / Item,int16 / category,культура,ItemCodes.csv
+Element Code / Element,int16 / category,показатель (5412/5312/5510),Elements.csv
+Year Code,int16,год,-
+Unit,category,единица измерения,-
+Value,float32,значение,-
+Flag,category,флаг качества,Flags.csv
