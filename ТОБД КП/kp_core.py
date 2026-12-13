@@ -27,21 +27,21 @@ CFG = {
     "window_final": (1992, 2024),             # n = 33, согласовано с гл. 1
     "window_probe": (2000, 2024),             # проверка чувствительности к началу окна
     "split_halves_rule": "первые 16 лет против последних 17 (при n = 33)",
-    "train": (1992, 2019), "holdout": (2020, 2024), "forecast": (2025, 2026),
     "z_classic": 3.0, "z_threshold": 3.5, "iqr_k_inner": 1.5, "iqr_k_outer": 3.0,
     "flag_A_share_min": 0.90, "agg_area_code_min": 5000,
+    # пороги критериев покрытия теории (раздел F)
+    "R2_strong": 0.8, "p_notrend": 0.05, "tail_ratio": 2.0,
+    "min_countries": 2, "max_countries": 3, "min_crops": 2, "max_crops": 3,
     "consistency_tol": 0.01, "min_years": 10, "alpha": 0.05, "dpi": 220,
 }
-# FINAL — заданный список кандидатов; какие из них войдут в анализ, определяют критерии раздела F.
-FINAL = {"areas": ["Russian Federation", "Kazakhstan", "France", "United States of America", "China"],
-         "items": ["Wheat", "Barley", "Maize (corn)"],
-         "main_row": ("Russian Federation", "Wheat")}
+MAIN_ROW = ("Russian Federation", "Wheat")     # главный ряд, обязательно входит в итоговый набор
 POOL_AREAS = ["Russian Federation", "Kazakhstan", "Ukraine", "Belarus", "Poland", "Germany",
               "France", "United States of America", "Canada", "India", "China", "Argentina",
               "Australia", "Türkiye"]
-POOL_ITEMS = list(FINAL["items"])
+POOL_ITEMS = ["Wheat", "Barley", "Maize (corn)"]
 
 CROP_RU = {"Wheat": "пшеница", "Barley": "ячмень", "Maize (corn)": "кукуруза"}
+CROP_GEN = {"Wheat": "пшеницы", "Barley": "ячменя", "Maize (corn)": "кукурузы"}   # родительный падеж для подписей
 AREA_RU = {"Russian Federation": "Россия", "Kazakhstan": "Казахстан", "Ukraine": "Украина",
            "Belarus": "Беларусь", "Poland": "Польша", "Germany": "Германия", "France": "Франция",
            "United States of America": "США", "Canada": "Канада", "India": "Индия", "China": "Китай",
@@ -174,7 +174,7 @@ def pivot_series(df, area, item):
     wide["yield_t_ha"] = wide["yield_raw"] / CFG["yield_divisor"]   # (2)
     return wide.sort_index()
 
-# --- Статистические функции: формулы (4)–(20) ---
+# --- Статистические функции: формулы (4)–(18) ---
 def dynamics(y):
     """Формулы (4)–(7): приросты, темпы роста и прироста, средние показатели."""
     y = np.asarray(y, float); n = len(y)
@@ -188,12 +188,12 @@ def dynamics(y):
     return res, det
 
 def variation(y):
-    """Формулы (8)–(10): s, V (%), R, MAD, IQR."""
+    """Формулы (8)–(10): s, V (%), R, MAD (scipy.stats.median_abs_deviation), IQR."""
     y = np.asarray(y, float)
     q1, q3 = np.percentile(y, [25, 75]); med = np.median(y)
     return dict(mean=y.mean(), s=y.std(ddof=1), median=med,
                 V=y.std(ddof=1)/y.mean()*100.0, R=y.max()-y.min(),
-                MAD=np.median(np.abs(y-med)), IQR=q3-q1)
+                MAD=float(stats.median_abs_deviation(y)), IQR=q3-q1)
 
 def trend_fit(years, y):
     """Формулы (11)–(13): линейный тренд a0 + a1*t по МНК (statsmodels.OLS), R^2."""
@@ -202,7 +202,19 @@ def trend_fit(years, y):
     yhat = ols.predict(X)
     ss_res = ((yy-yhat)**2).sum(); ss_tot = ((yy-yy.mean())**2).sum()
     return dict(a0=ols.params[0], a1=ols.params[1], R2=1-ss_res/ss_tot,
-                p=ols.pvalues[1], se=ols.bse[1], yhat=yhat, ols=ols)
+                p=ols.pvalues[1], se=ols.bse[1], yhat=yhat, ols=ols, X=X)
+
+def trend_forms(years, y):
+    """Сравнение форм тренда из п. 1.2: прямая (11), парабола 2-й степени, показательная кривая
+    (МНК по ln y); R² для всех форм на исходной шкале уровней."""
+    t = np.asarray(years, float) - float(np.min(years)); yy = np.asarray(y, float)
+    def r2(yhat):
+        return 1-((yy-yhat)**2).sum()/((yy-yy.mean())**2).sum()
+    lin = sm.OLS(yy, sm.add_constant(t)).fit()
+    par = sm.OLS(yy, sm.add_constant(np.column_stack([t, t**2]))).fit()
+    exp_ = sm.OLS(np.log(yy), sm.add_constant(t)).fit()
+    return dict(R2_lin=r2(lin.fittedvalues), R2_par=r2(par.fittedvalues),
+                R2_exp=r2(np.exp(exp_.fittedvalues)), p_quad=par.pvalues[2])
 
 def detrended_pct(years, y):
     """Формула (14): относительные отклонения от тренда, %."""
@@ -230,7 +242,7 @@ def anomaly_flags(d):
     """Формулы (16)–(18): Z (|Z| > z_classic), модифицированная Z (|M| > z_threshold), границы IQR."""
     d = np.asarray(d, float)
     Z = (d-d.mean())/d.std(ddof=1)                                           # (16)
-    med = np.median(d); mad = np.median(np.abs(d-med))
+    med = np.median(d); mad = float(stats.median_abs_deviation(d))           # MAD без масштабирования (10)
     M = 0.6745*(d-med)/(mad if mad > 0 else np.nan)                          # (17)
     q1, q3 = np.percentile(d, [25, 75]); iqr = q3-q1
     lo_in = q1-CFG["iqr_k_inner"]*iqr; hi_in = q3+CFG["iqr_k_inner"]*iqr
@@ -242,29 +254,6 @@ def anomaly_flags(d):
     return dict(Z=Z, M=M, bounds=(lo_in, hi_in, lo_out, hi_out), hit_z=hit_z,
                 hit_m=hit_m, hit_iqr=hit_i, consistent=hits >= 2, single=hits == 1)
 
-def extrapolate(train_years, train_y, pred_years):
-    """Формула (19): экстраполяция линейного тренда за пределы обучающего периода."""
-    fit = trend_fit(train_years, train_y)
-    return fit, fit["a0"]+fit["a1"]*np.asarray(pred_years, float)
-
-def prediction_interval(fit, years, alpha=None):
-    """95 %-й предсказательный интервал для отдельного наблюдения (obs_ci), [22; 23]."""
-    alpha = CFG["alpha"] if alpha is None else alpha
-    X = sm.add_constant(np.asarray(years, float), has_constant="add")
-    pr = fit["ols"].get_prediction(X).summary_frame(alpha=alpha)
-    return pr["mean"].values, pr["obs_ci_lower"].values, pr["obs_ci_upper"].values
-
-def accuracy_metrics(y_true, y_pred):
-    """Формула (20): MAE, RMSE, MAPE [17]."""
-    y_true = np.asarray(y_true, float)
-    e = y_true-np.asarray(y_pred, float)
-    return dict(MAE=np.abs(e).mean(), RMSE=math.sqrt((e**2).mean()),
-                MAPE=np.abs(e/y_true).mean()*100.0)
-
-def baseline_last3(train_y, horizon):
-    """Ориентир: среднее последних трёх лет обучающей части."""
-    return np.repeat(np.asarray(train_y, float)[-3:].mean(), horizon)
-
 def full_row_metrics(wide, w0, w1):
     """Все метрики этапа E для ряда (страна x культура) в окне [w0, w1]; wide содержит столбец year."""
     g = wide[(wide["year"] >= w0) & (wide["year"] <= w1)].dropna(subset=["yield_t_ha"])
@@ -272,9 +261,14 @@ def full_row_metrics(wide, w0, w1):
     if len(y) < CFG["min_years"]:
         return None
     var0 = variation(y); fit, d = detrended_pct(yrs, y)
-    vard = variation(d); an = anomaly_flags(d); f = f_test_halves(d)
+    vard = variation(d); an = anomaly_flags(d); f = f_test_halves(d); cons = an["consistent"]
+    mad = vard["MAD"]
     return dict(n=len(y), mean=var0["mean"], a1=fit["a1"], R2=fit["R2"], p_trend=fit["p"],
-                V_raw=var0["V"], s_det=vard["s"], MAD=vard["MAD"], IQR=vard["IQR"],
-                n_anom=int(an["consistent"].sum()), n_single=int(an["single"].sum()),
+                V_raw=var0["V"], s_det=vard["s"], MAD=mad, IQR=vard["IQR"],
+                n_anom=int(cons.sum()), n_single=int(an["single"].sum()),
+                n_z_cons=int((cons & an["hit_z"]).sum()),            # согласованные аномалии с |Z| > 3
+                n_m_not_z=int((an["hit_m"] & ~an["hit_z"]).sum()),   # отмечены M, но не отмечены Z
+                n_extreme=int(((d < an["bounds"][2]) | (d > an["bounds"][3])).sum()),   # вне границ k = 3
+                tail_ratio=float(vard["s"]/(1.4826*mad)) if mad > 0 else np.nan,       # σ / (1,4826·MAD)
                 F=f["F"], pF=f["p"], s1=f["s1"], s2=f["s2"],
                 shareA=float((g["flag"] == "A").mean()), years=g["year"].tolist())
