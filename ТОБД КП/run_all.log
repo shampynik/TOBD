@@ -1,0 +1,5 @@
+Запуск: python build_notebook.py --execute
+Окружение: Python 3.12.3; pandas 2.3.1, numpy 2.3.1, scipy 1.16.0, matplotlib 3.10.3, seaborn 0.13.2, statsmodels 0.15.0, pyarrow 20.0.0
+Режим загрузки данных: кэш data/interim/cereals.parquet + load_meta.json (срез полного прогона по исходному CSV; сам CSV в репозитории — Git LFS-указатель).
+Для прогона по исходному CSV: git lfs pull, затем python build_notebook.py --execute (выводы раздела B будут из режима csv).
+Результат: выполнено 58 ячеек кода, ошибок 0; выводы разделов E–I не зависят от режима загрузки.
